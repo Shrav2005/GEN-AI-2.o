@@ -110,7 +110,7 @@ _INTENT_EXPANSIONS=(
     (r"\b(fail(?:ed|ure)?|backlogs?|atkt|reappear|supplementary|re[- ]?exam(?:ination)?|progression|promotion|clear(?:ing)?\s+(?:a\s+)?(?:subject|course))\b","official academic regulations failed course subject backlog ATKT supplementary re-examination reappear credits semester progression promotion eligibility"),
     (r"\b(syllabus|curriculum|subject|course|unit|semester)\b","official department program academic year regulation course code subject units teaching scheme syllabus PDF"),
     (r"\b(hod|head of department|faculty|staff|professor|email|phone|contact)\b","official department head faculty profile designation email phone roster"),
-    (r"\b(placement|internship|package|salary|recruitment)\b","official department placement report batch students placed eligible highest average salary internship"),
+    (r"\b(placement|internship|package|salary|recruit(?:s|er|ers|ing|ment)?)\b","official PCCOE placement report recruiter company employer top recruiters batch students placed salary internship"),
     (r"\b(exam|examination|timetable|assessment|calendar|schedule)\b","official examination timetable academic calendar program semester exam session published date"),
     (r"\b(scholarship|tfws|ebc|freeship|financial aid)\b","official scholarship eligibility required documents deadline financial aid"),
     (r"\b(notice|circular|announcement|deadline|last date)\b","latest official notice circular publication date deadline department"),
@@ -661,7 +661,7 @@ class PCCOEKnowledgeAgent:
         # well. A single matching chunk may contain only the page heading while
         # the answer-bearing table is stored in a later chunk.
         topic_patterns={
-            "Placements and careers":r"placement|recruitment|internship|package|salary|career",
+            "Placements and careers":r"placement|recruit(?:s|er|ers|ing|ment)?|internship|package|salary|career",
             "Tuition and fees":r"fee|fees|tuition|cost|charges",
             "Syllabus and curriculum":r"syllabus|curriculum|course structure|subject|unit",
             "Academic calendars and schedules":r"academic calendar|calendar|timetable|schedule|exam date|holiday|orientation",
@@ -674,6 +674,7 @@ class PCCOEKnowledgeAgent:
         }
         intent=analyze_query(question)
         topics=[category for category,pattern in topic_patterns.items() if re.search(pattern,question,re.I)]
+        complete_list="complete_list" in intent.get("requested_information",[])
         if intent.get("topic")=="programs":
             topics=["Programs and departments"]
         requested_year=intent.get("academic_year")
@@ -735,6 +736,8 @@ class PCCOEKnowledgeAgent:
             lines=[line for line in (text or "").splitlines()
                    if line.strip() and not line.lstrip().lower().startswith("link:")]
             if not topics:
+                return True
+            if complete_list and meta.get("category") in topics:
                 return True
             for topic in topics:
                 if topic=="Programs and departments" and meta.get("category")==topic:
@@ -1018,7 +1021,7 @@ class PCCOEKnowledgeAgent:
                 hit for hit in ranked
                 if (hit["metadata"].get("source_id"),hit["metadata"].get("chunk"),hit["metadata"].get("url")) not in explicit_keys
             ]
-        return ranked[:30]
+        return ranked[:60 if complete_list else 30]
 
 
 knowledge_agent=PCCOEKnowledgeAgent()

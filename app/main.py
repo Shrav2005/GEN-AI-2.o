@@ -21,7 +21,7 @@ from .store import collection,search,_terms
 from .agent import knowledge_agent, _looks_multilingual, _model_query_plan, _needs_model_query_plan
 from .ingest import ingest
 from . import crawler
-from .taxonomy import DEPARTMENT_HOSTS, infer_department, resolve_department
+from .taxonomy import DEPARTMENT_HOSTS, extract_academic_year, infer_department, resolve_department
 from .query_understanding import analyze_query, detect_fee_subtopic, clarify_if_underspecified, scope_clarification_followup, syllabus_course_terms, wants_comprehensive_answer
 from .conversations import conversations
 from .resilience import call_with_retry
@@ -75,6 +75,10 @@ def _conversation_context(history,max_messages=24,max_chars=18000):
         used+=len(line)+1
     return "\n".join(reversed(lines))
 
+def _source_academic_year(metadata):
+    value=metadata.get("academic_year")
+    return extract_academic_year(str(value)) if value else None
+
 def generate(question, evidence, history=None, extracted_context=None, references=None):
     provider=settings.active_llm_provider()
     refs=references if references is not None else source_references(evidence,max_sources=3)
@@ -86,7 +90,8 @@ def generate(question, evidence, history=None, extracted_context=None, reference
         answer_lines=[line for line in hit["text"].splitlines() if not re.match(r"^\s*Link\s*:",line,re.I)]
         passage_text="\n".join(answer_lines).strip()
         if passage_text:
-            period=f" — academic year {meta.get('academic_year')}" if meta.get("academic_year") else ""
+            academic_year=_source_academic_year(meta)
+            period=f" — academic year {academic_year}" if academic_year else ""
             scope=f" — {hit['source_scope']} evidence" if hit.get("source_scope") else ""
             passages.append(f"{ref} {meta.get('title','PCCOE source')}{period}{scope} — {meta.get('url','')} — page {meta.get('page','n/a')}\n{passage_text}")
     if evidence:
@@ -106,6 +111,7 @@ def generate(question, evidence, history=None, extracted_context=None, reference
             "Do not include a references section; the interface displays source cards separately.",
             "Finish with a short **Official sources** list using only supplied citation labels and readable titles; never include raw URLs, metadata, or long filenames.",
         )
+        system_prompt+=" For list questions, include every distinct matching item and table row supported by the supplied passages, group them by the source's labels, and preserve the year and scope; do not present partnerships as recruiters unless the source calls them recruiters."
         system_prompt+=" For multi-part questions, address each explicit part. For policies, identify which program, regulation, and date each passage governs; explain supported thresholds, consequences, exceptions, and next steps without generalizing one program's rule to everyone. Answer supported parts even if another detail is missing, state the precise evidence gap, and ask one focused follow-up only if the missing detail changes the answer."
         system_prompt+=" For requests asking where to find or access information, give the relevant official page or document location first; do not dump its retrieved contents. Summarize only details that answer the question, avoid raw OCR, metadata, or long filenames, and distinguish historical material from information verified as current."
     prompt=system_prompt+history_text+"\n\nQUESTION: "+question+("\n\nSOURCE PASSAGES:\n"+"\n\n".join(passages) if evidence else "")
@@ -199,13 +205,14 @@ def generate_extractively(question,evidence,ref_by_key=None):
                 start=preceding[-1].start()
                 end=next((marker.start() for marker in list_markers if marker.start()>start),len(passage))
                 passage=passage[start:end].strip()
-            candidates.append((1.0+max(0,min(1,hit.get("rank_score",hit.get("score",0)))),passage,ref,title,meta.get("academic_year"),hit))
+            candidates.append((1.0+max(0,min(1,hit.get("rank_score",hit.get("score",0)))),passage,ref,title,_source_academic_year(meta),hit))
             continue
         # Keep each PDF/table row intact, but do not mistake a bare navigation
         # link for the answer. The link is still exposed in References.
         for part in re.split(r"\n+|(?<=[.!?])\s+",text):
             sentence=" ".join(part.split()).strip(" •|—-")
-            if not sentence or re.match(r"^(?:link|home|menu|navigation)\s*:",sentence,re.I): continue
+            if (not sentence or re.match(r"^(?:link|home|menu|navigation)\s*:",sentence,re.I)
+                    or re.match(r"^(?:page description:|explore\b|apply now\b|click here\b)",sentence,re.I)): continue
             word_count=len(sentence.split())
             if word_count<3 or word_count>100: continue
             evidence_terms=_terms(sentence)
@@ -226,23 +233,26 @@ def generate_extractively(question,evidence,ref_by_key=None):
                     supported_coverage>=(0.55 if comprehensive else 0.75)
                     or chunk_coverage>=(0.55 if comprehensive else 0.7)
                 )) or process_line:
-                candidates.append((score,sentence,ref,title,meta.get("academic_year"),hit))
+                candidates.append((score,sentence,ref,title,_source_academic_year(meta),hit))
     # Show the answer-bearing rows from the best matching sources and retain
     # each row's own citation. Avoid repeating navigation labels or old OCR.
-    selected=[]; seen_lines=set(); source_counts={}
+    selected=[]; seen_lines=[]; source_counts={}
     for score,sentence,ref,title,year,hit in sorted(candidates,key=lambda row:row[0],reverse=True):
         norm=re.sub(r"\W+"," ",sentence.lower()).strip()
-        if norm in seen_lines: continue
+        if not norm or any(
+            norm==previous or (min(len(norm),len(previous))>=50 and (norm in previous or previous in norm))
+            for previous in seen_lines
+        ): continue
         source_id=hit["metadata"].get("source_key") or hit["metadata"].get("url")
-        if source_counts.get(source_id,0)>=(6 if comprehensive else 4): continue
-        seen_lines.add(norm); source_counts[source_id]=source_counts.get(source_id,0)+1
-        selected.append((sentence,ref,title,year))
-        if len(selected)>=(16 if comprehensive else 8): break
+        if source_counts.get(source_id,0)>=(24 if comprehensive else 4): continue
+        seen_lines.append(norm); source_counts[source_id]=source_counts.get(source_id,0)+1
+        selected.append((sentence,ref,title,year,hit))
+        if len(selected)>=(48 if comprehensive else 8): break
     if not selected:
         return "The indexed PCCOE sources do not contain a passage that directly answers this question. Try a more specific query or use Update Info to refresh the index."
     out=["Here is the relevant information I could extract from the indexed official PCCOE material:"]
     last_source=None
-    for sentence,ref,title,year in selected:
+    for sentence,ref,title,year,hit in selected:
         key=(title,year)
         if key!=last_source:
             scope=" — college-wide source, not a department-specific listing" if hit.get("source_scope")=="college-wide" else ""
@@ -251,7 +261,7 @@ def generate_extractively(question,evidence,ref_by_key=None):
         out.append(f"- {sentence[:1500]} {ref}")
     source_rows=[]
     seen_sources=set()
-    for _,ref,title,_ in selected:
+    for _,ref,title,_,_ in selected:
         if ref not in seen_sources:
             seen_sources.add(ref)
             source_rows.append(f"- {ref} {_readable_source_title(title)}")
@@ -1635,7 +1645,7 @@ def _filter_grounded_evidence(question,hits):
         "activities":r"club|chapter|association|society|student team|\bteam\b|event|activity",
         "syllabus":r"syllabus|curriculum|course|unit|semester|subject",
         "faculty":r"faculty|professor|lecturer|hod|head of department|staff|email|phone|contact",
-        "placements":r"placement|recruitment|internship|package|salary|employer",
+        "placements":r"placement|recruit(?:s|er|ers|ing|ment)?|internship|package|salary|employer",
         "exams":r"exam|examination|assessment|pattern",
         "schedules":r"academic calendar|calendar|timetable|schedule|holiday|orientation|exam date",
         "admissions":r"admission|eligibility|cap round|cutoff|entrance|application",
@@ -1810,6 +1820,8 @@ def _filter_grounded_evidence(question,hits):
             body_match=True
         # Category and page-title labels help retrieval, but they are not proof
         # that this particular passage supports the requested answer.
+        if not body_match and category_match and "complete_list" in intent.get("requested_information",[]):
+            body_match=True
         if not body_match:
             continue
         source_scope=None
@@ -2283,7 +2295,7 @@ def _format_clubs_answer(question,evidence):
 
 def _format_placement_answer(question,evidence):
     """Read year-labelled placement summaries from the retrieved source page."""
-    if not re.search(r"\b(placement|placements|package|packages|recruitment)\b",question,re.I): return None
+    if not re.search(r"\b(placement|placements|package|packages|recruit(?:s|er|ers|ing|ment)?)\b",question,re.I): return None
     groups={}
     for hit in evidence:
         meta=hit["metadata"]
@@ -2362,6 +2374,109 @@ def _format_placement_answer(question,evidence):
     out.append("\nThese figures are the values published in the placement summary; the linked PCCOE page is the source.")
     used=group or max(groups.values(),key=lambda values:max((h.get("rank_score",0) for h in values),default=0))
     return "\n".join(out),used
+
+def _format_placement_recruiters_answer(question,evidence):
+    intent=analyze_query(question)
+    if intent.get("topic")!="placements" or "complete_list" not in intent.get("requested_information",[]): return None
+    if not re.search(r"\b(companies|employers|recruiters|firms)\b",question,re.I): return None
+    groups={}
+    for hit in evidence:
+        meta=hit["metadata"]
+        identity=(meta.get("source_key") or meta.get("url"),meta.get("title",""))
+        title_url=(meta.get("title","")+" "+meta.get("url","")).lower()
+        if "placement" in title_url or meta.get("category")=="Placements and careers":
+            groups.setdefault(identity,[]).append(hit)
+    if not groups: return None
+    recruiter_markers=re.compile(
+        r"Few of our IT Product Recruiters|PCCOE Top Recruiters|Companies with more Job Offers|Major Off Campus Drives",
+        re.I,
+    )
+    for identity,source_hits in list(groups.items()):
+        if not recruiter_markers.search(_join_pdf_chunks(source_hits)):
+            continue
+        fresh_hits=crawler.cached_source_hits(identity[0])
+        groups[identity]=fresh_hits or _indexed_source_hits(identity[0]) or source_hits
+
+    def section(text,start_pattern,end_pattern=None):
+        start=re.search(start_pattern,text,re.I)
+        if not start: return ""
+        remaining=text[start.end():]
+        end=re.search(end_pattern,remaining,re.I) if end_pattern else None
+        return remaining[:end.start()] if end else remaining
+
+    def category_names(value):
+        value=re.sub(r"\betc\.?\s*$","",value.strip(),flags=re.I)
+        names=[]
+        for item in re.split(r"\s*,\s*|\s+(?:and|&)\s+",value):
+            name=item.strip(" .:;-\n")
+            if name and name.casefold() not in {existing.casefold() for existing in names}:
+                names.append(name)
+        return names
+
+    def table_rows(value,pattern):
+        flat=" ".join(value.split())
+        return list(re.finditer(pattern,flat,re.I))
+
+    def parsed_group(hits):
+        text=_join_pdf_chunks(hits)
+        it_names=category_names(section(
+            text,r"Few of our IT Product Recruiters\s*:",r"Few of our Core\s*/\s*Manufacturing Recruiters\s*:"
+        ))
+        core_names=category_names(section(
+            text,r"Few of our Core\s*/\s*Manufacturing Recruiters\s*:",r"Placement Data\b"
+        ))
+        salary_rows=[
+            (match.group(1).strip(),match.group(2).strip())
+            for match in table_rows(
+                section(text,r"PCCOE Top Recruiters\b",r"Companies with more Job Offers\b"),
+                r"(?<!\S)\d+\s*\|\s*([^|]+?)\s*\|\s*([\d,.]+)\s*L\b",
+            )
+        ]
+        offer_rows=[
+            (match.group(1).strip(),match.group(2).strip())
+            for match in table_rows(
+                section(text,r"Companies with more Job Offers\b",r"Major Off Campus Drives\b"),
+                r"(?<!\S)\d+\s*\|\s*([^|]+?)\s*\|\s*([\d,]+)(?=\s+\d+\s*\||\s*$)",
+            )
+        ]
+        offcampus_rows=[
+            (re.sub(r"\s*\("," (",match.group(1).strip()).strip(),match.group(2).replace(",",""),match.group(3).replace(",",""))
+            for match in table_rows(
+                section(text,r"Major Off Campus Drives\b"),
+                r"(?<!\S)\d+\s*\|\s*([^|]+?)\s*\|\s*([\d,]+)\s*\|\s*([\d,]+)",
+            )
+        ]
+        return text,it_names,core_names,salary_rows,offer_rows,offcampus_rows
+
+    candidates=[(parsed_group(hits),hits) for hits in groups.values()]
+    data,selected=max(
+        candidates,
+        key=lambda item:sum(len(group) for group in item[0][1:]),
+    )
+    text,it_names,core_names,salary_rows,offer_rows,offcampus_rows=data
+    if not any((it_names,core_names,salary_rows,offer_rows,offcampus_rows)): return None
+    references=source_references(selected,max_sources=1)
+    citation=references[0]["id"] if references else "[1]"
+    out=[
+        "The indexed official PCCOE placement page lists the following companies. Its figures mix PCCOE placements with wider PCET/off-campus activity and do not confirm which employers are recruiting right now."
+    ]
+    if it_names:
+        out.append(f"\n**IT/product recruiters** {citation}\n"+", ".join(it_names)+".")
+    if core_names:
+        out.append(f"\n**Core/manufacturing recruiters** {citation}\n"+", ".join(core_names)+".")
+    if salary_rows:
+        out.append(f"\n**Top recruiter entries with reported salary (LPA)** {citation}")
+        out.extend(f"- {name}: {salary} LPA" for name,salary in salary_rows)
+    if offer_rows:
+        out.append(f"\n**Companies with PCCOE offer counts shown by academic year** {citation}")
+        out.extend(f"- {name}: {count} offers" for name,count in offer_rows)
+    if offcampus_rows:
+        out.append(f"\n**PCET off-campus drives (broader than PCCOE alone)** {citation}")
+        out.extend(
+            f"- {name}: {count} offers from {registered} registered students"
+            for name,registered,count in offcampus_rows
+        )
+    return "\n".join(out),selected
 
 def _format_fee_answer(question,evidence):
     """Extract approved annual fees and label any later FRA figure as proposed."""
@@ -2894,7 +3009,7 @@ def answer(question,history=None):
     # source document even when the query's phrasing differs from its title.
     hits=knowledge_agent.retrieve(
         contextual_question,
-        limit=30 if syllabus_query or schedule_query or analyze_query(contextual_question).get("topic")=="academic_policy" else 18,
+        limit=30 if syllabus_query or schedule_query or wants_comprehensive_answer(contextual_question) or analyze_query(contextual_question).get("topic")=="academic_policy" else 18,
         conversation_context=conversation_context,
         # Clear, detailed queries skip an up-front LLM round trip. Retrieval
         # may still invoke the planner when its initial indexed matches are weak.
@@ -3009,7 +3124,7 @@ def answer(question,history=None):
         # evidence; its rewrites remain retrieval hints only.
         planned_hits=knowledge_agent.retrieve(
             contextual_question,
-            limit=30 if syllabus_query or schedule_query or analyze_query(contextual_question).get("topic")=="academic_policy" else 18,
+            limit=30 if syllabus_query or schedule_query or wants_comprehensive_answer(contextual_question) or analyze_query(contextual_question).get("topic")=="academic_policy" else 18,
             conversation_context=conversation_context,
             use_planner=True,
             force_planner=True,
@@ -3093,6 +3208,18 @@ def answer(question,history=None):
             message=(f"{detail}The indexed PCCOE evidence does not establish the semester-promotion rule, so I can’t confirm that outcome. "
                      "Which PCCOE program, admission batch/regulation, and semester should I check?")
             return {"answer":_translate_grounded_answer(question,message),"sources":refs,"confidence":round(confidence,3),"fallback":True,"generation":"insufficient-pccoe-progression-evidence","last_checked":datetime.now(timezone.utc).isoformat()}
+    recruiter_result=_format_placement_recruiters_answer(effective_question,hits)
+    if recruiter_result:
+        message,recruiter_hits=recruiter_result
+        references=source_references(recruiter_hits,max_sources=1)
+        return {
+            "answer":_translate_grounded_answer(question,message),
+            "sources":references,
+            "confidence":round(confidence,3),
+            "fallback":False,
+            "generation":"structured-recruiter-list",
+            "last_checked":datetime.now(timezone.utc).isoformat(),
+        }
     terms=_terms(question)
     best_coverage=max((hit.get("coverage",0) for hit in hits),default=0)
     confidence=hits[0].get("rank_score",hits[0]["score"]) if hits else 0
@@ -3139,11 +3266,13 @@ def answer(question,history=None):
             reverse=True,
         )[:18]
     comprehensive_query=wants_comprehensive_answer(effective_question)
+    if comprehensive_query and not policy_query:
+        answer_candidates=hits
     evidence_source_limit=8 if policy_query or comprehensive_query else 3
     answer_evidence=_compact_evidence(
         answer_candidates,
         max_sources=evidence_source_limit,
-        max_chunks_per_source=5 if comprehensive_query else (2 if policy_query else 3),
+        max_chunks_per_source=12 if comprehensive_query else (2 if policy_query else 3),
     )
     source_list=source_references(answer_evidence,max_sources=evidence_source_limit)
     minimum_coverage=0.6 if len(terms)>=3 else 0.75

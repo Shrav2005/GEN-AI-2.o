@@ -14,7 +14,7 @@ from fastapi import BackgroundTasks
 from pypdf import PdfWriter
 
 from app.store import _chunks, _terms
-from app.main import _admission_process_chunks, _compact_evidence, _compose_grounded_answer, _coverage_metadatas, _filter_grounded_evidence, _format_attendance_answer, _format_clubs_answer, _format_faculty_answer, _format_fee_answer, _format_hod_contact_answer, _format_placement_answer, _format_program_offerings_answer, _format_syllabus_answer, _indexed_metadatas, _is_academic_calendar_query, _is_exam_pattern_query, _is_exam_timetable_query, _is_source_location_query, _queue_source_refreshes, _refresh_official_academic_calendars, _refresh_official_exam_timetables, _schedule_answer, _source_location_answer, _syllabus_course_rows, _timetable_semester_code, _timetable_url_matches, _translate_grounded_answer, answer, generate, generate_extractively, scraper_stop, scraper_sync, source_references
+from app.main import _admission_process_chunks, _compact_evidence, _compose_grounded_answer, _coverage_metadatas, _filter_grounded_evidence, _format_attendance_answer, _format_clubs_answer, _format_faculty_answer, _format_fee_answer, _format_hod_contact_answer, _format_placement_answer, _format_placement_recruiters_answer, _format_program_offerings_answer, _format_syllabus_answer, _indexed_metadatas, _is_academic_calendar_query, _is_exam_pattern_query, _is_exam_timetable_query, _is_source_location_query, _queue_source_refreshes, _refresh_official_academic_calendars, _refresh_official_exam_timetables, _schedule_answer, _source_location_answer, _syllabus_course_rows, _timetable_semester_code, _timetable_url_matches, _translate_grounded_answer, answer, generate, generate_extractively, scraper_stop, scraper_sync, source_references
 from app.ingest import extract
 from app.crawler import _crawlable_url, _public_host, _retryable_urls, _prioritize_unseen_seeds, _retry_unindexed_faculty_rosters, _seed_urls, _xml_payload_text, add_sitemap, extract_html, load_robots, needs_startup_crawl, request_stop
 from app.agent import PCCOEKnowledgeAgent, _looks_multilingual, _model_query_plan, _needs_model_query_plan, _preserve_query_constraints
@@ -2669,6 +2669,7 @@ BCE25PE01 Program Elective 4 - 4 2 4 - 1 10 10 30 50 - 50 150
         self.assertEqual(classify_category("https://www.computer.pccoepune.com/syllabus","Computer Engineering Syllabus","Admissions portal navigation"),"Syllabus and curriculum")
         self.assertEqual(infer_department("https://www.computer.pccoepune.com/syllabus"),"Computer Engineering")
         self.assertEqual(extract_academic_year("Syllabus 2025-26"),"2025-2026")
+        self.assertIsNone(extract_academic_year("PCCOE Placement Stats 2025 - 61 LPA"))
 
     def test_question_bank_has_26_categories_and_language_variants(self):
         path=Path(__file__).resolve().parents[1]/"data"/"question_bank.json"
@@ -2757,8 +2758,85 @@ BCE25PE01 Program Elective 4 - 4 2 4 - 1 10 10 30 50 - 50 150
         self.assertIn("Step 1: Complete seat acceptance",result)
         self.assertIn("Step 2: Fill out the ERP Admission Form",result)
 
+    def test_comprehensive_extractive_answer_keeps_long_lists_and_skips_marketing_copy(self):
+        rows=[
+            f"The college offers student services including support option number {number} for students."
+            for number in range(1,21)
+        ]
+        hit={
+            "text":"Page description: Explore the services and apply now.\n"+"\n".join(rows),
+            "metadata":{"title":"PCCOE Student Services","url":"https://www.pccoepune.com/student-services.php","academic_year":"2025-2061"},
+            "rank_score":0.8,
+        }
+        result=generate_extractively("Which student services does the college offer?",[hit])
+        self.assertIn("support option number 1",result)
+        self.assertIn("support option number 20",result)
+        self.assertNotIn("Page description:",result)
+        self.assertNotIn("apply now",result)
+        self.assertNotIn("academic year 2025-2061",result)
+
     def test_department_placement_question_enters_pccoe_retrieval(self):
         self.assertEqual(analyze_query("What were the previous year Computer Engineering placements?")["topic"],"placements")
+
+    def test_recruiter_question_is_a_comprehensive_placement_list(self):
+        question="Which companies recruit from PCCOE?"
+        plan=analyze_query(question)
+        self.assertEqual(plan["topic"],"placements")
+        self.assertEqual(plan["requested_information"],["complete_list"])
+        self.assertTrue(wants_comprehensive_answer(question))
+
+    def test_recruiter_answer_includes_all_source_sections_and_scopes_off_campus_data(self):
+        url="https://www.pccoepune.com/test-placement-list.php"
+        def chunk(text,number):
+            return {
+                "text":text,
+                "metadata":{
+                    "title":"PCCOE Placement Stats","url":url,"source_key":url,
+                    "source_id":url,"chunk":number,"category":"Placements and careers",
+                    "department":"Institution-wide","type":"HTML",
+                },
+                "rank_score":0.9,"score":0.9,"coverage":0.9,"line_coverage":0.9,
+            }
+        hits=[
+            chunk(
+                "Campus Placements\n"
+                "Few of our IT Product Recruiters : Uber, LinkedIn, Amazon, etc.\n"
+                "Few of our Core / Manufacturing Recruiters : Mercedes Benz, Tata Steel, etc.\n"
+                "Placement Data",
+                0,
+            ),
+            chunk(
+                "PCCOE Top Recruiters (With Higher Salaries):\n"
+                "Sr. No. | Company | Salary (Lacs per Year)\n"
+                "1 | Uber | 61 L\n2 | LinkedIn | 60.34 L",
+                1,
+            ),
+            chunk(
+                "3 | Amazon | 47.88 L\n"
+                "Companies with more Job Offers to PCCOE students\n"
+                "1 | Capgemini (2024-2025) | 250\n"
+                "Major Off Campus Drives conducted by PCET\n"
+                "1 | TCS (For all students across Maharashtra) | 4500 | 640\n"
+                "2 | IBM (For students across India) | 3500 | 230",
+                2,
+            ),
+        ]
+        question="Which companies recruit from PCCOE?"
+        result=_format_placement_recruiters_answer(question,hits)
+        self.assertIsNotNone(result)
+        self.assertIn("IT/product recruiters",result[0])
+        self.assertIn("Core/manufacturing recruiters",result[0])
+        self.assertIn("Amazon: 47.88 LPA",result[0])
+        self.assertIn("Capgemini (2024-2025): 250 offers",result[0])
+        self.assertIn("TCS (For all students across Maharashtra): 640 offers from 4500 registered students",result[0])
+        self.assertIn("PCET off-campus drives (broader than PCCOE alone)",result[0])
+        self.assertEqual(result[0].count("IBM (For students across India)"),1)
+        with patch("app.main._refresh_retrieved_sources"), patch("app.main.knowledge_agent.retrieve",return_value=hits):
+            response=answer(question)
+        self.assertEqual(response["generation"],"structured-recruiter-list")
+        self.assertIn("Uber",response["answer"])
+        self.assertIn("Amazon: 47.88 LPA",response["answer"])
+        self.assertEqual(len(response["sources"]),1)
 
     def test_table_first_placement_page_returns_previous_batch_summary(self):
         hit={"text":"2025 Batch Placement Data\nTable:\nTotal Number of students placed till date | 214\nHighest Salary | 60.34 LPA\nAverage Salary | 6.78 LPA\nMedian Salary | 5 LPA\nTable:\nTotal Students | 298\nEligible Students | 286\nPlaced Students | 218\nHighest Salary till date | 22 LPA\nAverage Salary | 6.54 LPA\nMedian Salary | 5.75 LPA",

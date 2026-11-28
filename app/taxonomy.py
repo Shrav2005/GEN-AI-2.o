@@ -11,7 +11,7 @@ CATEGORY_RULES = [
     ("Examinations and assessment", ("exam", "examination", "revaluation", "assessment", "result", "backlog")),
     ("Academic regulations and attendance", ("attendance", "regulation", "grading", "semester progression", "academic discipline")),
     ("Hostel and accommodation", ("hostel", "mess", "accommodation", "warden")),
-    ("Placements and careers", ("placement", "recruitment", "internship", "training", "career", "employer")),
+    ("Placements and careers", ("placement", "recruit", "internship", "training", "career", "employer")),
     ("Higher studies and research guidance", ("gate", "gre", "cat", "gmat", "ielts", "toefl", "higher studies")),
     ("Faculty and official contacts", ("faculty", "hod", "head of department", "office", "contact", "dean")),
     ("Student welfare and safety", ("grievance", "anti-ragging", "safety", "welfare", "internal complaint", "counselling")),
@@ -162,7 +162,10 @@ def extract_academic_year(value: str):
     normalized=[]
     for start,end in matches:
         end=start[:2]+end if len(end)==2 else end
+        if not 0 <= int(end)-int(start) <= 2:
+            continue
         normalized.append((int(start),int(end),f"{start}-{end}"))
+    if not normalized: return None
     # Pages often mention an older policy first and put the current academic
     # year near a later notice/table. Keep the newest explicit range.
     return max(normalized,key=lambda item:(item[0],item[1]))[2]

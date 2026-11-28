@@ -98,7 +98,7 @@ _QUERY_TOPICS=(
     ("Academic calendars and schedules",r"\b(calendar|timetable|schedule|semester start)\b"),
     ("Examinations and assessment",r"\b(exam|examination|assessment|revaluation|result)\b"),
     ("Academic regulations and attendance",r"\b(attendance|progression|regulation|promotion|backlog)\b"),
-    ("Placements and careers",r"\b(placement|internship|package|salary|recruitment|career)\b"),
+    ("Placements and careers",r"\b(placement|internship|package|salary|recruit(?:s|er|ers|ing|ment)?|career)\b"),
     ("Faculty and official contacts",r"\b(faculty|staff|professor|teacher|hod|head of department|email|phone|contact)\b"),
     ("Hostel and accommodation",r"\b(hostel|accommodation|mess|warden)\b"),
     ("Campus facilities",r"\b(facility|facilities|library|laboratory|labs?|wifi|medical|infrastructure)\b"),

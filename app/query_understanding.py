@@ -57,6 +57,12 @@ def _is_enumerative_query(question: str):
         r"available|include(?:s|d)?|consist(?:s|ed)?\s+of|feature(?:s|d)?)\b",
         question or "",
         re.I,
+    ) or re.search(
+        r"\b(?:what|which)\b.{0,80}\b(?:companies|employers|recruiters|firms|organizations|"
+        r"services|facilities|clubs|chapters|scholarships|documents|requirements|subjects|"
+        r"courses|departments|events|internships|opportunities|options)\b",
+        question or "",
+        re.I,
     ))
 
 def _academic_scope(question: str):
@@ -125,7 +131,7 @@ def analyze_query(question: str):
         elif _is_program_offerings_query(question): topic="programs"
         elif re.search(r"\b(attend(?:ance|ence)|shortfall|detain(?:ed|tion)?|fail(?:ed|ure)?|backlogs?|atkt|reappear|supplementary|re[- ]?exam(?:ination)?|progression|promotion|clear(?:ing)?\s+(?:a\s+)?(?:subject|course))\b",question,re.I): topic="academic_policy"
         elif re.search(r"\b(hod|head of department|faculty|staff|professor)\b",question,re.I): topic="faculty"
-        elif re.search(r"\b(placement|placements|package|recruitment|internship)\b",question,re.I): topic="placements"
+        elif re.search(r"\b(placement|placements|package|recruit(?:s|er|ers|ing|ment)?|internship)\b",question,re.I): topic="placements"
         elif re.search(r"\b(calendar|timetable|time\s*table|schedule)\b",question,re.I): topic="schedules"
         elif re.search(r"\b(exam|examination|assessment|pattern)\b",question,re.I): topic="exams"
         elif re.search(r"\b(clubs?|chapters?|societies|student organizations?)\b",question,re.I): topic="activities"
