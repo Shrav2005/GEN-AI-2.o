@@ -1,6 +1,8 @@
 import os
 import re
 import base64
+import csv
+import threading
 import time
 from io import BytesIO
 from pypdf import PdfReader, PdfWriter
@@ -8,8 +10,43 @@ from docx import Document
 from .store import add_document, collection, remove_source_id
 from .taxonomy import classify_category, infer_department, extract_academic_year
 from .config import settings
+from .document_parsing import format_table_rows
 from datetime import datetime, timezone
 
+_rapid_ocr_engine=None
+_rapid_ocr_lock=threading.Lock()
+
+def _rapid_ocr_pages(data,page_numbers):
+    """Run optional local OCR for page images when remote OCR is unavailable."""
+    import numpy as np
+    import pypdfium2 as pdfium
+    from rapidocr_onnxruntime import RapidOCR
+
+    global _rapid_ocr_engine
+    with _rapid_ocr_lock:
+        if _rapid_ocr_engine is None:
+            _rapid_ocr_engine=RapidOCR()
+        engine=_rapid_ocr_engine
+        document=pdfium.PdfDocument(data)
+        sections=[]
+        try:
+            for page_number in page_numbers:
+                page=document[page_number]
+                bitmap=page.render(scale=1.5)
+                try:
+                    image=bitmap.to_pil()
+                    try:
+                        result,_=engine(np.array(image))
+                    finally:
+                        image.close()
+                finally:
+                    bitmap.close()
+                    page.close()
+                lines=[str(item[1]).strip() for item in (result or []) if len(item)>1 and str(item[1]).strip()]
+                sections.append(f"Page {page_number+1}\n"+"\n".join(lines))
+        finally:
+            document.close()
+    return "\n\n".join(sections)
 
 def _groq_retry_delay(error, retry_number):
     response=getattr(error,"response",None)
@@ -122,11 +159,6 @@ def extract(filename: str, data: bytes, source_url: str = ""):
         is_schedule=re.search(r"calendar|timetable|examination|exam schedule",(filename+" "+source_url),re.I)
         needs_ocr=(is_schedule and extracted_size<200) or (is_faculty_roster and extracted_size<1000) or extracted_size<80 or bool(image_only_pages)
         if needs_ocr:
-            if not settings.gemini_api_key and not settings.groq_api_key:
-                raise RuntimeError(f"Scanned PDF requires OCR, but no OCR provider is configured: {filename}")
-            if len(data)>20_000_000:
-                raise RuntimeError(f"Scanned PDF exceeds the 20 MB OCR limit: {filename}")
-
             if is_faculty_roster:
                 prompt=("Transcribe this official college faculty roster into plain text, preserving every faculty member's full name, "
                         "designation, qualification, specialization, joining/designation dates, and currently-associated status exactly as printed. "
@@ -151,19 +183,24 @@ def extract(filename: str, data: bytes, source_url: str = ""):
             ocr_sections=[]
             ocr_engines=set()
             gemini_disabled=False
+            groq_disabled=False
+            last_batch_error=None
             for offset in range(0,len(pages_to_ocr),4):
                 page_numbers=pages_to_ocr[offset:offset+4]
                 page_range=f"{page_numbers[0]+1}-{page_numbers[-1]+1}"
                 batch_prompt=f"{prompt} These are original PDF pages {page_range}; include the page number with each page's content."
                 ocr_text=""
                 gemini_error=None
+                groq_error=None
                 if settings.gemini_api_key and not gemini_disabled:
-                    writer=PdfWriter()
-                    for page_number in page_numbers:
-                        writer.add_page(reader.pages[page_number])
-                    batch=BytesIO()
-                    writer.write(batch)
                     try:
+                        writer=PdfWriter()
+                        for page_number in page_numbers:
+                            writer.add_page(reader.pages[page_number])
+                        batch=BytesIO()
+                        writer.write(batch)
+                        if batch.tell()>20_000_000:
+                            raise ValueError(f"OCR page batch exceeds the 20 MB provider limit: pages {page_range}")
                         from google import genai
                         from google.genai import types
                         client=genai.Client(
@@ -184,8 +221,9 @@ def extract(filename: str, data: bytes, source_url: str = ""):
                         if ocr_text: ocr_engines.add("gemini")
                     except Exception as exc:
                         gemini_error=exc
+                        last_batch_error=exc
                         gemini_disabled=True
-                if not ocr_text and settings.groq_api_key:
+                if not ocr_text and settings.groq_api_key and not groq_disabled:
                     try:
                         groq_sections=[]
                         for groq_offset in range(0,len(page_numbers),2):
@@ -198,22 +236,44 @@ def extract(filename: str, data: bytes, source_url: str = ""):
                         ocr_text="\n".join(groq_sections)
                         if ocr_text: ocr_engines.add("groq-vision")
                     except Exception as exc:
-                        gemini_detail=f"Gemini {type(gemini_error).__name__}" if gemini_error else "Gemini returned no text"
-                        raise RuntimeError(
-                            f"Both OCR providers failed for {filename}, pages {page_range} ({gemini_detail}; Groq {type(exc).__name__})"
-                        ) from exc
-                elif not ocr_text:
-                    if gemini_error:
-                        raise RuntimeError(
-                            f"Gemini OCR failed for {filename}, pages {page_range}: {type(gemini_error).__name__}"
-                        ) from gemini_error
-                    raise RuntimeError(f"Gemini returned no OCR text for {filename}, pages {page_range}")
+                        groq_error=exc
+                        last_batch_error=exc
+                        groq_disabled=True
                 if not ocr_text:
-                    raise RuntimeError(f"OCR providers returned no text for {filename}, pages {page_range}")
+                    try:
+                        ocr_text=_rapid_ocr_pages(data,page_numbers)
+                        if ocr_text: ocr_engines.add("rapidocr")
+                    except Exception as exc:
+                        local_error=exc
+                        provider_errors=[]
+                        if gemini_error: provider_errors.append(f"Gemini {type(gemini_error).__name__}")
+                        elif settings.gemini_api_key: provider_errors.append("Gemini returned no text")
+                        if groq_error: provider_errors.append(f"Groq {type(groq_error).__name__}")
+                        elif settings.groq_api_key and not ocr_text: provider_errors.append("Groq returned no text")
+                        if not settings.gemini_api_key and not settings.groq_api_key:
+                            provider_errors.append("no remote OCR provider is configured")
+                        details="; ".join(provider_errors+[f"local OCR {type(local_error).__name__}"])
+                        raise RuntimeError(
+                            f"OCR failed for {filename}, pages {page_range}: {details}"
+                        ) from local_error
+                if not ocr_text:
+                    provider_errors=[]
+                    if gemini_error: provider_errors.append(type(gemini_error).__name__)
+                    elif settings.gemini_api_key: provider_errors.append("Gemini returned no text")
+                    if groq_error: provider_errors.append(f"Groq {type(groq_error).__name__}")
+                    elif settings.groq_api_key: provider_errors.append("Groq returned no text")
+                    if not settings.gemini_api_key and not settings.groq_api_key:
+                        provider_errors.append("no remote OCR provider is configured")
+                    details="; ".join(provider_errors) or "no OCR engine returned text"
+                    raise RuntimeError(f"OCR returned no text for {filename}, pages {page_range}: {details}")
                 ocr_sections.append(f"Pages {page_range}\n{ocr_text}")
 
             ocr_text="\n\n".join(ocr_sections)
             if len(ocr_text)<80:
+                if last_batch_error:
+                    raise RuntimeError(
+                        f"OCR returned too little readable text for {filename}, pages {page_range}: {type(last_batch_error).__name__}"
+                    ) from last_batch_error
                 raise RuntimeError(f"OCR returned too little readable text for {filename}")
             if is_faculty_roster:
                 ocr_text=re.sub(r"\b[A-Z]{5}\d{4}[A-Z]\b","[redacted PAN]",ocr_text,flags=re.I)
@@ -226,40 +286,72 @@ def extract(filename: str, data: bytes, source_url: str = ""):
                 docs.append(ocr_doc)
         return docs
     if ext==".docx":
-        d=Document(BytesIO(data)); sections=[]
-        for paragraph in d.paragraphs:
-            if paragraph.text.strip(): sections.append(paragraph.text.strip())
-        for table in d.tables:
-            for row in table.rows:
-                cells=[cell.text.strip().replace("\n"," / ") for cell in row.cells]
-                if any(cells): sections.append(" | ".join(cells))
+        d=Document(BytesIO(data)); sections=[]; context=""
+        for block in d.element.body.iterchildren():
+            if block.tag.endswith("}p"):
+                from docx.text.paragraph import Paragraph
+                paragraph=Paragraph(block,d)
+                value=paragraph.text.strip()
+                if value:
+                    sections.append(value)
+                    if paragraph.style and paragraph.style.name.startswith("Heading"):
+                        context=value
+            elif block.tag.endswith("}tbl"):
+                from docx.table import Table
+                table=Table(block,d)
+                rows=[[cell.text for cell in row.cells] for row in table.rows]
+                table_text=format_table_rows(rows,context,header_row=0)
+                if table_text: sections.append(table_text)
         text="\n".join(sections)
     elif ext==".pptx":
         from pptx import Presentation
         presentation=Presentation(BytesIO(data)); sections=[]
         for number,slide in enumerate(presentation.slides,1):
             parts=[]
+            slide_title=next((shape.text.strip() for shape in slide.shapes
+                              if getattr(shape,"is_placeholder",False)
+                              and getattr(shape,"placeholder_format",None)
+                              and shape.placeholder_format.type==1
+                              and getattr(shape,"has_text_frame",False)
+                              and shape.text.strip()),"")
             for shape in slide.shapes:
                 if getattr(shape,"has_text_frame",False):
                     value="\n".join(p.text.strip() for p in shape.text_frame.paragraphs if p.text.strip())
                     if value: parts.append(value)
                 if getattr(shape,"has_table",False):
-                    for row in shape.table.rows:
-                        cells=[cell.text.strip().replace("\n"," / ") for cell in row.cells]
-                        if any(cells): parts.append(" | ".join(cells))
+                    rows=[[cell.text for cell in row.cells] for row in shape.table.rows]
+                    table_text=format_table_rows(rows,slide_title,header_row=0)
+                    if table_text: parts.append(table_text)
             if parts: sections.append(f"Slide {number}:\n"+"\n".join(parts))
         text="\n".join(sections)
     elif ext==".xlsx":
         from openpyxl import load_workbook
         workbook=load_workbook(BytesIO(data),read_only=True,data_only=True); sections=[]
         for sheet in workbook.worksheets:
-            sections.append(f"Sheet: {sheet.title}")
-            for row in sheet.iter_rows(values_only=True):
-                cells=[str(value).strip().replace("\n"," / ") for value in row if value is not None and str(value).strip()]
-                if cells: sections.append(" | ".join(cells))
+            context=f"Sheet: {sheet.title}"
+            sections.append(context)
+            rows=[list(row) for row in sheet.iter_rows(values_only=True)]
+            nonempty_rows=[(index,row) for index,row in enumerate(rows) if any(value is not None and str(value).strip() for value in row)]
+            header_index=next(
+                (index for index,row in nonempty_rows[:8]
+                 if sum(bool(value is not None and str(value).strip()) for value in row)>=2
+                 and sum(bool(isinstance(value,str) and value.strip()) for value in row)>=2),
+                None,
+            )
+            if header_index is None:
+                table_text=format_table_rows(rows,context)
+                if table_text: sections.append(table_text)
+            else:
+                for index,row in nonempty_rows:
+                    if index<header_index:
+                        title=" | ".join(str(value).strip() for value in row if value is not None and str(value).strip())
+                        if title: sections.append(f"{context} | {title}")
+                table_text=format_table_rows(rows[header_index:],context,header_row=0)
+                if table_text: sections.append(table_text)
         text="\n".join(sections)
     elif ext==".csv":
-        text=data.decode("utf-8-sig",errors="replace")
+        rows=list(csv.reader(data.decode("utf-8-sig",errors="replace").splitlines()))
+        text=format_table_rows(rows,os.path.basename(filename),header_row=0)
     elif ext in (".txt",".md"): text=data.decode("utf-8",errors="replace")
     else: raise ValueError("Supported uploads are PDF, DOCX, TXT, and MD")
     checked_at=datetime.now(timezone.utc).isoformat()

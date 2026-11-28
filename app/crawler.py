@@ -1,6 +1,7 @@
 import asyncio
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
@@ -20,6 +21,9 @@ from bs4 import BeautifulSoup
 from .config import settings
 from .store import add_document, collection, remove_document, _terms
 from .taxonomy import classify_category, infer_department, extract_academic_year
+from .document_parsing import format_table_rows
+
+logger=logging.getLogger(__name__)
 
 running = False
 _stop_requested = False
@@ -37,6 +41,23 @@ _STATIC_ASSET_EXTENSIONS = {
     ".js", ".map", ".mp3", ".mp4", ".ogg", ".otf", ".png", ".svg",
     ".ttf", ".webm", ".webp", ".woff", ".woff2",
 }
+_PCCOE_PUNE_HOSTS = frozenset({
+    "pccoepune.com",
+    "www.pccoepune.com",
+    "computer.pccoepune.com",
+    "www.computer.pccoepune.com",
+    "it.pccoepune.com",
+    "entc.pccoepune.com",
+    "compregional.pccoepune.com",
+    "civil.pccoepune.com",
+    "mechanical.pccoepune.com",
+    "aiml.pccoepune.com",
+    "fe.pccoepune.com",
+    "mca.pccoepune.com",
+    "research.pccoepune.com",
+    "i-mace.pccoepune.com",
+    "sig.pccoepune.com",
+})
 
 def _write_json(path: Path, value: dict):
     """Atomically persist crawler state so restarts do not erase progress."""
@@ -73,6 +94,29 @@ def has_pending_checkpoint():
     report = checkpoint if isinstance(checkpoint, dict) else last_sync
     return bool(_retryable_urls(report.get("errors", []))) and report.get("status") in {"partial", "interrupted", "stopped"}
 
+def needs_startup_crawl(now=None):
+    """Resume unfinished work or refresh a completed index when it becomes stale."""
+    if running:
+        return False
+    if has_pending_checkpoint():
+        return True
+    status=status_snapshot()
+    if status.get("status")!="complete":
+        return True
+    interval_hours=settings.crawl_interval_hours
+    if interval_hours<=0:
+        return False
+    try:
+        finished=datetime.fromisoformat(status["finished_at"])
+        if finished.tzinfo is None:
+            finished=finished.replace(tzinfo=timezone.utc)
+    except (KeyError,TypeError,ValueError):
+        return True
+    current=now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current=current.replace(tzinfo=timezone.utc)
+    return current-finished>=timedelta(hours=interval_hours)
+
 def request_stop():
     """Ask the active crawl to stop after its current request and checkpoint."""
     global _stop_requested
@@ -102,6 +146,8 @@ def _retryable_urls(errors):
     for item in errors or []:
         url=item.get("url")
         error=str(item.get("error","")).strip()
+        if url and not _crawlable_url(url):
+            continue
         retry_after=item.get("retry_after")
         if retry_after:
             try:
@@ -112,7 +158,10 @@ def _retryable_urls(errors):
         # Retry interrupted/empty-timeout failures and transient server errors.
         # Permanent 4xx responses remain terminal; robots.txt exclusions never
         # enter this list because they are recorded as skips, not failures.
+        ocr_provider_configured=bool(settings.gemini_api_key.strip() or settings.groq_api_key.strip())
+        ocr_retryable=ocr_provider_configured and "no ocr provider is configured" in error.casefold()
         transient=(not error or "Response exceeded the 8 MB streaming limit" in error
+                   or ocr_retryable
                    or re.search(
                        r"Timeout|ConnectError|ReadError|RemoteProtocolError|"
                        # DNS lookups fail with different wording per OS. Windows reports
@@ -209,6 +258,8 @@ def _url_shape_problem(url: str):
     host = p.hostname.lower()
     if not any(host == d or host.endswith("." + d) for d in domains):
         return "outside allowed domains"
+    if (host == "pccoepune.com" or host.endswith(".pccoepune.com")) and host not in _PCCOE_PUNE_HOSTS:
+        return "outside allowed PCCOE Pune hosts"
     return None
 
 def _url_rejection(url: str):
@@ -374,7 +425,7 @@ def _js_object_records(source, limit=200):
 def _json_payload_text(raw, max_records=1200):
     """Turn JSON-LD and common client-app state blobs into readable records."""
     output=[]; seen=set(); visited=0
-    def walk(value):
+    def walk(value,path=()):
         nonlocal visited
         if visited>=max_records: return
         if isinstance(value,dict):
@@ -388,15 +439,60 @@ def _json_payload_text(raw, max_records=1200):
                 norm=re.sub(r"\W+"," ",line.casefold()).strip()
                 if norm not in seen:
                     output.append(line); seen.add(norm); visited+=1
-            for item in value.values():
-                if isinstance(item,(dict,list)): walk(item)
+            else:
+                for key,val in pairs:
+                    if visited>=max_records: break
+                    record="/".join((*path,key))+": "+val
+                    norm=re.sub(r"\W+"," ",record.casefold()).strip()
+                    if norm not in seen:
+                        output.append(record); seen.add(norm); visited+=1
+            for key,item in value.items():
+                if isinstance(item,(dict,list)): walk(item,(*path,str(key)))
         elif isinstance(value,list):
-            for item in value: walk(item)
+            for index,item in enumerate(value):
+                walk(item,(*path,f"[{index+1}]"))
     if not raw or len(raw)>4_000_000: return ""
     try: payload=json.loads(raw)
     except (ValueError,TypeError): return ""
     walk(payload)
     return "\n\n".join(output)
+
+def _xml_payload_text(raw, max_records=1200):
+    """Preserve XML leaf values with their element path and attribute labels."""
+    if not raw or len(raw)>4_000_000: return ""
+    root=ElementTree.fromstring(raw)
+    output=[]
+    def local_name(value):
+        return value.rsplit("}",1)[-1].split(":")[-1]
+    def walk(node,path=()):
+        if len(output)>=max_records: return
+        current=path+(local_name(node.tag),)
+        prefix="/".join(current)
+        for key,value in node.attrib.items():
+            if len(output)>=max_records: return
+            value=str(value).strip()
+            if value: output.append(f"{prefix}/@{local_name(key)}: {value}")
+        value=(node.text or "").strip()
+        if value and len(output)<max_records:
+            output.append(f"{prefix}: {value}")
+        for child in node:
+            if len(output)>=max_records: break
+            walk(child,current)
+    walk(root)
+    return "\n".join(output)
+
+def _index_xml_source(url, body, extraction):
+    text=_xml_payload_text(body)
+    if not text: return 0
+    checked=datetime.now(timezone.utc).isoformat()
+    title=urlsplit(url).path.rsplit("/",1)[-1] or "PCCOE structured XML data"
+    return add_document(text,{
+        "title":title,"url":url,"source_key":url,"source_id":url,
+        "category":classify_category(url,title,text),"department":infer_department(url,title),
+        "academic_year":extract_academic_year(url+" "+title+" "+text),
+        "type":"XML","extraction":extraction,"last_checked_at":checked,
+        "last_successful_sync_at":checked,
+    })
 
 def _json_data_text(soup, max_records=1200):
     """Turn JSON-LD and common client-app state blobs into readable records."""
@@ -489,6 +585,8 @@ def refresh_live_source(url: str, timeout: float = 12, query: str | None = None,
                 checked=datetime.now(timezone.utc).isoformat()
                 title=urlsplit(url).path.rsplit("/",1)[-1] or "PCCOE structured data"
                 return add_document(text,{"title":title,"url":url,"source_key":url,"source_id":url,"category":classify_category(url,title,text),"department":infer_department(url,title),"academic_year":extract_academic_year(url+" "+title+" "+text),"type":"JSON","extraction":"live-json","last_checked_at":checked,"last_successful_sync_at":checked})
+            if extension==".xml" or "xml" in content_type:
+                return _index_xml_source(url,response.content,"live-xml")
             if "html" not in content_type and "xhtml" not in content_type: return 0
             soup=BeautifulSoup(response.content,"html.parser")
             title=soup.title.get_text(" ",strip=True) if soup.title else url
@@ -539,6 +637,7 @@ def refresh_live_source(url: str, timeout: float = 12, query: str | None = None,
                 except Exception: continue
             return added
     except Exception:
+        logger.exception("Live source refresh failed for %s",url)
         return 0
 
 def canonical(url: str) -> str:
@@ -552,8 +651,38 @@ _CORE_ADMISSION_SEEDS = (
     "https://www.pccoepune.com/cut-off.php",
 )
 
+_CORE_PCCOE_DISCOVERY_SEEDS = (
+    "https://computer.pccoepune.com/",
+    "https://it.pccoepune.com/",
+    "https://entc.pccoepune.com/",
+    "https://compregional.pccoepune.com/",
+    "https://civil.pccoepune.com/",
+    "https://mechanical.pccoepune.com/",
+    "https://aiml.pccoepune.com/",
+    "https://fe.pccoepune.com/",
+    "https://mca.pccoepune.com/",
+    "https://research.pccoepune.com/",
+    "https://i-mace.pccoepune.com/",
+    "https://sig.pccoepune.com/",
+    "https://www.pccoepune.com/rules-and-regulations.php",
+    "https://www.pccoepune.com/pdf/RR/B.Tech-R&R-V2.4.pdf",
+    "https://www.pccoepune.com/syllabi.php",
+    "https://www.pccoepune.com/deandesk.php",
+    "https://www.pccoepune.com/courses-for-study.php",
+    "https://computer.pccoepune.com/syllabus",
+    "https://computer.pccoepune.com/assets/pdf/TY-syllabus-26-27(Regulations2023).pdf",
+    "https://it.pccoepune.com/btechsyllabus",
+    "https://entc.pccoepune.com/syllabi.php",
+    "https://compregional.pccoepune.com/syllabus.php",
+    "https://civil.pccoepune.com/pages/academics/curriculum-syllabus.php",
+    "https://mechanical.pccoepune.com/syllabus/UndergraduateProgram.php",
+    "https://aiml.pccoepune.com/syllabus",
+    "https://fe.pccoepune.com/syllabus.php",
+    "https://mca.pccoepune.com/syllabus.php",
+)
+
 def _seed_urls():
-    configured=[settings.college_url,*settings.seed_urls.split(","),*_CORE_ADMISSION_SEEDS]
+    configured=[settings.college_url,*settings.seed_urls.split(","),*_CORE_ADMISSION_SEEDS,*_CORE_PCCOE_DISCOVERY_SEEDS]
     return list(dict.fromkeys(canonical(value.strip()) for value in configured if value.strip()))
 
 def _retry_unindexed_faculty_rosters(seed_urls, seen):
@@ -623,12 +752,33 @@ def extract_html(soup: BeautifulSoup, base_url: str = "") -> str:
             continue
         captured_blocks.add(key)
         sections.append("Faculty profile record:\n" + value)
-    for node in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "a", "button", "dt", "dd", "tr"]):
-        if node.name=="tr":
-            cells=[cell.get_text(" ",strip=True) for cell in node.find_all(["th","td"],recursive=False)]
-            value=" | ".join(cell for cell in cells if cell)
-        else:
-            value = node.get_text(" ", strip=True)
+    active_heading=""
+    for node in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "a", "button", "dt", "dd", "table"]):
+        if re.fullmatch(r"h[1-6]",node.name):
+            active_heading=node.get_text(" ",strip=True)
+            if active_heading: sections.append(active_heading)
+            continue
+        if node.name=="table":
+            rows=[]
+            has_header=False
+            for row in node.find_all("tr"):
+                if row.find_parent("table") is not node:
+                    continue
+                cells=row.find_all(["th","td"],recursive=False)
+                if cells:
+                    has_header=has_header or any(cell.name=="th" for cell in cells)
+                    rows.append([cell.get_text(" ",strip=True) for cell in cells])
+            caption=node.find("caption",recursive=False)
+            context=" | ".join(part for part in (
+                active_heading,
+                caption.get_text(" ",strip=True) if caption else "",
+            ) if part)
+            table_text=format_table_rows(rows,context,header_row=0 if has_header else None)
+            if table_text: sections.append(table_text)
+            continue
+        if node.find_parent("table"):
+            continue
+        value = node.get_text(" ", strip=True)
         if value:
             if node.name=="a" and node.get("href"):
                 sections.append(f"Link: {value} | {urljoin(base_url, node.get('href'))}")
@@ -692,9 +842,11 @@ async def _read_scoped_redirects(url,client,limit,timeout_seconds):
                 return response.status_code,body
     raise RuntimeError(f"Too many redirects while fetching {url}")
 
-async def add_sitemap(url: str, client: httpx.AsyncClient, queue: deque, visited: set, depth=0, errors=None):
-    if depth > 4 or url in visited or not safe_url(url) or len(queue)>=settings.max_crawl_pages:
-        return
+async def add_sitemap(url: str, client: httpx.AsyncClient, queue: deque, visited: set, depth=0, errors=None, known_urls=None):
+    if depth > 4 or url in visited or not safe_url(url):
+        return True
+    if len(queue)>=settings.max_crawl_queue_urls:
+        return False
     visited.add(url)
     try:
         status_code,body=await _read_scoped_redirects(url,client,4_000_000,30)
@@ -702,7 +854,8 @@ async def add_sitemap(url: str, client: httpx.AsyncClient, queue: deque, visited
             if errors is not None: errors.append({"url":url,"error":f"HTTP {status_code}"})
             if status_code in (408,425,429) or status_code>=500:
                 visited.discard(url)
-            return
+                return False
+            return True
         if url.lower().endswith(".gz"):
             import zlib
             decompressor=zlib.decompressobj(16+zlib.MAX_WBITS)
@@ -711,21 +864,29 @@ async def add_sitemap(url: str, client: httpx.AsyncClient, queue: deque, visited
             body+=decompressor.flush()
             if len(body)>32_000_000: return
         root = ElementTree.fromstring(body)
+        truncated=False
         for element in root.iter():
-            if len(queue)>=settings.max_crawl_pages: break
             if not element.tag.endswith("loc") or not element.text:
                 continue
             candidate = canonical(element.text.strip())
             if not safe_url(candidate) or not _crawlable_url(candidate):
                 continue
             if candidate.lower().endswith((".xml", ".xml.gz")):
-                await add_sitemap(candidate, client, queue, visited, depth + 1, errors)
-            elif candidate not in queue:
+                if not await add_sitemap(candidate, client, queue, visited, depth + 1, errors, known_urls):
+                    truncated=True
+                    break
+            elif candidate not in queue and (known_urls is None or candidate not in known_urls):
+                if len(queue)>=settings.max_crawl_queue_urls:
+                    truncated=True
+                    break
                 queue.append(candidate)
+        if truncated:
+            visited.discard(url)
+        return not truncated
     except Exception as exc:
         if errors is not None: errors.append({"url":url,"error":str(exc)[:240]})
         visited.discard(url)
-        return
+        return False
 
 async def crawl():
     global running, last_sync, _crawl_continuation_task, _stop_requested
@@ -740,7 +901,7 @@ async def crawl():
     resume = isinstance(checkpoint, dict) and checkpoint.get("status") in {"running", "interrupted", "partial", "stopped"} and bool(checkpoint.get("queue"))
     if resume:
         queue = deque(checkpoint.get("queue", []))
-        seen = set(checkpoint.get("seen", []))
+        seen = {url for url in checkpoint.get("seen", []) if _url_shape_problem(url) is None}
         sitemap_seen = set(checkpoint.get("sitemap_seen", []))
         seed_urls = _seed_urls()
         # Retry transient failures from an interrupted/partial run before the
@@ -769,9 +930,40 @@ async def crawl():
     robots_blocked = int(checkpoint.get("robots_blocked", 0)) if resume else 0
     unsupported = int(checkpoint.get("unsupported", 0)) if resume else 0
     skipped_details = checkpoint.get("skipped_details", []) if resume else []
+    out_of_scope = [(url, _url_shape_problem(url)) for url in queue]
+    out_of_scope = [(url, reason) for url, reason in out_of_scope if reason is not None]
+    if out_of_scope:
+        out_of_scope_set = {url for url, _ in out_of_scope}
+        queue = deque(url for url in queue if url not in out_of_scope_set)
+        skipped_details.extend(
+            {"url": url, "reason": f"Excluded from crawl: {reason}"}
+            for url, reason in out_of_scope
+        )
+        skipped_details[:] = skipped_details[-200:]
     sitemap_errors = checkpoint.get("sitemap_error_details", []) if resume else []
     failures = checkpoint.get("errors", []) if resume else []
     retry_counts = checkpoint.get("retry_counts", {}) if resume else {}
+    excluded_failures = [
+        item for item in failures
+        if item.get("url") and (
+            _url_shape_problem(item["url"]) is not None
+            or not _crawlable_url(item["url"])
+        )
+    ]
+    if excluded_failures:
+        excluded_failure_urls = {item["url"] for item in excluded_failures}
+        failures = [item for item in failures if item.get("url") not in excluded_failure_urls]
+        failed = max(0, failed - len(excluded_failures))
+        for item in excluded_failures:
+            url=item["url"]
+            reason=_url_shape_problem(url) or "Static asset excluded from text indexing"
+            skipped_details.append({"url":url,"reason":reason})
+        skipped_details[:] = skipped_details[-200:]
+        skipped_robots += len(excluded_failures)
+        retry_counts = {
+            url: count for url, count in retry_counts.items()
+            if _url_shape_problem(url) is None and _crawlable_url(url)
+        }
     started = datetime.fromisoformat(checkpoint["started_at"]) if resume and checkpoint.get("started_at") else started
     starting_seen_count = len(seen)
     last_sync = {"status": "running", "processed": processed, "failed": failed, "started_at": started.isoformat(), "resuming": resume, "queued": len(queue)}
@@ -823,13 +1015,18 @@ async def crawl():
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, headers={"User-Agent": AGENT + "/1.0 (polite academic crawler)"}) as client:
             parser, sitemaps = await load_robots(settings.college_url, client, robots_cache)
             for sitemap in sitemaps:
-                await add_sitemap(sitemap, client, queue, sitemap_seen, errors=sitemap_errors)
+                await add_sitemap(sitemap, client, queue, sitemap_seen, errors=sitemap_errors,known_urls=seen)
             checkpoint_state(force=True)
             while queue and len(seen) - starting_seen_count < settings.max_crawl_pages and not _stop_requested:
                 while _active_queries:
                     await asyncio.sleep(0.05)
                 url = canonical(queue.popleft())
-                if url in seen or not _crawlable_url(url):
+                if url in seen:
+                    continue
+                if not _crawlable_url(url):
+                    skipped_robots += 1
+                    skipped_details.append({"url":url,"reason":"Static asset excluded from text indexing"})
+                    skipped_details[:] = skipped_details[-200:]
                     continue
                 rejection = _url_rejection(url)
                 if rejection:
@@ -847,7 +1044,7 @@ async def crawl():
                 try:
                     parser, host_sitemaps = await load_robots(url, client, robots_cache)
                     for sitemap in host_sitemaps:
-                        await add_sitemap(sitemap, client, queue, sitemap_seen, errors=sitemap_errors)
+                        await add_sitemap(sitemap, client, queue, sitemap_seen, errors=sitemap_errors,known_urls=seen)
                 except Exception as exc:
                     record_failure(url,exc)
                     continue
@@ -857,6 +1054,7 @@ async def crawl():
                     skipped_details.append({"url":url,"reason":"Disallowed by host robots.txt"})
                     continue
                 seen.add(url)
+                logger.info("Fetching PCCOE source %s", url)
                 try:
                     async with client.stream("GET", url) as response:
                         if response.is_redirect:
@@ -880,6 +1078,7 @@ async def crawl():
                         transfer_timeout=min(3600,max(90,rate_budget if is_document else 90))
                         async with asyncio.timeout(transfer_timeout):
                             body = await read_limited(response, 40_000_000)
+                    logger.info("Fetched PCCOE source %s (%s bytes)", url, len(body))
                     content_type = response.headers.get("content-type", "").lower()
                     changed = 0
                     file_path=url.lower().split("?",1)[0]
@@ -902,6 +1101,8 @@ async def crawl():
                             checked_at=datetime.now(timezone.utc).isoformat()
                             filename=urlsplit(url).path.rsplit("/",1)[-1] or "PCCOE structured data"
                             changed=await asyncio.to_thread(add_document,text,{"title":filename,"url":url,"category":classify_category(url,filename,text),"department":infer_department(url,filename),"academic_year":extract_academic_year(url+" "+filename+" "+text),"type":"JSON","extraction":"json-data","last_checked_at":checked_at,"last_successful_sync_at":checked_at})
+                    elif extension==".xml" or "xml" in content_type:
+                        changed=await asyncio.to_thread(_index_xml_source,url,body,"xml-data")
                     elif "html" in content_type or "xhtml" in content_type:
                         soup = BeautifulSoup(body, "html.parser")
                         title = soup.title.get_text(" ", strip=True) if soup.title else url
@@ -964,6 +1165,7 @@ async def crawl():
                         updated += 1
                     else:
                         unchanged += 1
+                    logger.info("Indexed PCCOE source %s (%s chunks changed)", url, changed)
                 except httpx.HTTPStatusError as exc:
                     status_code=exc.response.status_code
                     terminal=status_code<500 and status_code not in (408,425,429)

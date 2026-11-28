@@ -14,7 +14,10 @@ class ConversationStore:
         self.path.parent.mkdir(parents=True,exist_ok=True)
         with self._db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS conversations (session_id TEXT PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-            db.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, sources TEXT NOT NULL DEFAULT '[]', fallback INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+            db.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, sources TEXT NOT NULL DEFAULT '[]', fallback INTEGER NOT NULL DEFAULT 0, generation TEXT NOT NULL DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+            columns={row["name"] for row in db.execute("PRAGMA table_info(messages)")}
+            if "generation" not in columns:
+                db.execute("ALTER TABLE messages ADD COLUMN generation TEXT NOT NULL DEFAULT ''")
             db.execute("CREATE INDEX IF NOT EXISTS messages_session_id ON messages(session_id,id)")
     @contextmanager
     def _db(self):
@@ -38,13 +41,13 @@ class ConversationStore:
         with self._db() as db: rows=db.execute("SELECT role,content FROM messages WHERE session_id=? ORDER BY id DESC LIMIT ?",(key,limit)).fetchall()
         return [dict(row) for row in reversed(rows)]
     def messages(self,key,limit=100):
-        with self._db() as db: rows=db.execute("SELECT role,content,sources,fallback FROM (SELECT * FROM messages WHERE session_id=? ORDER BY id DESC LIMIT ?) ORDER BY id",(key,limit)).fetchall()
-        return [{"role":r["role"],"text":r["content"],"sources":json.loads(r["sources"]),"fallback":bool(r["fallback"])} for r in rows]
+        with self._db() as db: rows=db.execute("SELECT role,content,sources,fallback,generation FROM (SELECT * FROM messages WHERE session_id=? ORDER BY id DESC LIMIT ?) ORDER BY id",(key,limit)).fetchall()
+        return [{"role":r["role"],"text":r["content"],"sources":json.loads(r["sources"]),"fallback":bool(r["fallback"]),"generation":r["generation"] or None} for r in rows]
     def append_turn(self,key,user,result):
         if not self.exists(key):
             with self._db() as db: db.execute("INSERT OR IGNORE INTO conversations(session_id) VALUES(?)",(key,))
         with self._db() as db:
-            db.executemany("INSERT INTO messages(session_id,role,content,sources,fallback) VALUES(?,?,?,?,?)",[(key,"user",user,"[]",0),(key,"assistant",result.get("answer",""),json.dumps(result.get("sources",[])),int(bool(result.get("fallback"))))])
+            db.executemany("INSERT INTO messages(session_id,role,content,sources,fallback,generation) VALUES(?,?,?,?,?,?)",[(key,"user",user,"[]",0,""),(key,"assistant",result.get("answer",""),json.dumps(result.get("sources",[])),int(bool(result.get("fallback"))),result.get("generation","") or "")])
             db.execute("DELETE FROM messages WHERE session_id=? AND id NOT IN (SELECT id FROM messages WHERE session_id=? ORDER BY id DESC LIMIT 100)",(key,key))
 
 conversations=ConversationStore()

@@ -1,4 +1,13 @@
+import os
+from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_LOCAL_CHROMA_PATH = (
+    str(Path(os.environ["LOCALAPPDATA"]) / "PCCOE-Knowledge-Assistant" / "chroma")
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA")
+    else "./data/chroma"
+)
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -12,7 +21,7 @@ class Settings(BaseSettings):
     groq_ocr_model: str = "qwen/qwen3.8-27b"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2"
-    chroma_path: str = "./data/chroma"
+    chroma_path: str = _LOCAL_CHROMA_PATH
     data_path: str = "./data"
     college_url: str = "https://www.pccoepune.com/"
     allowed_domains: str = "pccoepune.com"
@@ -35,14 +44,25 @@ class Settings(BaseSettings):
         "https://www.pccoepune.com/academic-calendar.php",
         "https://www.pccoepune.com/timetable-examinations.php",
         "https://www.pccoepune.com/notice-circular.php",
+        "https://www.pccoepune.com/syllabi.php",
+        "https://www.pccoepune.com/deandesk.php",
+        "https://www.pccoepune.com/courses-for-study.php",
         "https://www.pccoepune.com/nba-records.php",
         "https://www.pccoepune.com/pdf/nba-records/Faculty-List-2022-to-2026-Comp.pdf",
         "https://www.computer.pccoepune.com/", "https://computer.pccoepune.com/",
+        "https://computer.pccoepune.com/syllabus",
+        "https://computer.pccoepune.com/assets/pdf/TY-syllabus-26-27(Regulations2023).pdf",
         "https://it.pccoepune.com/", "https://entc.pccoepune.com/",
+        "https://it.pccoepune.com/btechsyllabus",
         "https://compregional.pccoepune.com/", "https://civil.pccoepune.com/",
+        "https://compregional.pccoepune.com/syllabus.php",
+        "https://civil.pccoepune.com/pages/academics/curriculum-syllabus.php",
         "https://mechanical.pccoepune.com/", "https://aiml.pccoepune.com/",
+        "https://mechanical.pccoepune.com/syllabus/UndergraduateProgram.php",
+        "https://aiml.pccoepune.com/syllabus",
         "https://aiml.pccoepune.com/faculty-profile",
         "https://fe.pccoepune.com/", "https://mca.pccoepune.com/",
+        "https://fe.pccoepune.com/syllabus.php",
         "https://www.pccoepune.com/bvoc/",
         "https://computer.pccoepune.com/faculty-profile",
         "https://computer.pccoepune.com/computer-hod",
@@ -65,6 +85,7 @@ class Settings(BaseSettings):
     confidence_threshold: float = 0.50
     live_web_fallback: bool = True
     max_crawl_pages: int = 5000
+    max_crawl_queue_urls: int = 50000
     crawl_interval_hours: int = 24
     frontend_origin: str = "http://localhost:5173"
 

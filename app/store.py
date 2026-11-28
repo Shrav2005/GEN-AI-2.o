@@ -1,11 +1,12 @@
 import hashlib, os, sqlite3
 import re
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from contextlib import contextmanager
 import chromadb
 from .config import settings
-from .taxonomy import DEPARTMENT_HOSTS
+from .taxonomy import DEPARTMENT_HOSTS, infer_department, resolve_department
 
 os.makedirs(settings.chroma_path, exist_ok=True)
 client = chromadb.PersistentClient(path=settings.chroma_path)
@@ -114,14 +115,20 @@ _QUERY_TOPICS=(
 def _query_topics(query):
     return {category for category,pattern in _QUERY_TOPICS if re.search(pattern,query,re.I)}
 
-# Latin letters/digits plus the Devanagari block used by Hindi and Marathi.
-# Previously only [a-zA-Z0-9] was kept, so every Devanagari query produced zero
-# terms and the lexical (FTS) signal contributed nothing for those languages.
-_TERM_PATTERN = re.compile(r"[a-z0-9\u0900-\u097f]+")
-
 def _terms(value):
     words = set()
-    for word in _TERM_PATTERN.findall(value.lower()):
+    tokens=[]
+    current=[]
+    for character in unicodedata.normalize("NFC",str(value).lower()):
+        category=unicodedata.category(character)
+        if category[0] in {"L","N"} or (category[0]=="M" and current):
+            current.append(character)
+        elif current:
+            tokens.append("".join(current))
+            current=[]
+    if current:
+        tokens.append("".join(current))
+    for word in tokens:
         word = _SYNONYMS.get(word, word)
         # Length rules are for short English tokens (e.g. "is", "ty"); a two-letter
         # Devanagari word such as "फी" (fee) is meaningful and must be kept.
@@ -135,6 +142,12 @@ def _terms(value):
             word = word[:-1]
         words.add(word)
     return words
+
+def _year_ranges(value):
+    ranges=[]
+    for start,end in re.findall(r"\b(20\d{2})\s*[-–/]\s*(\d{2}|20\d{2})\b",value or ""):
+        ranges.append((int(start),int(start[:2]+end) if len(end)==2 else int(end)))
+    return ranges
 
 def _chunks(text, size=1150, overlap=160):
     """Chunk by paragraph/sentence boundaries so course units and table rows stay readable."""
@@ -282,6 +295,7 @@ def search(query, limit=5):
     expected_topics=_query_topics(query)
     query_phrase=" ".join(re.findall(r"[a-zA-Z0-9]+",query.lower()))
     academic_year=re.search(r"\b20\d{2}\s*[-–/]\s*(?:\d{2}|20\d{2})\b",query)
+    requested_year_ranges=_year_ranges(query)
     for doc_id,row in dense_rows.items():
         doc=row["text"]; meta=row["metadata"]
         title_terms=_terms(str(meta.get("title",""))+" "+str(meta.get("url","")))
@@ -306,9 +320,9 @@ def search(query, limit=5):
         category=str(meta.get("category", ""))
         if expected_topics:
             if category in expected_topics:
-                row["rank_score"]+=0.06
+                row["rank_score"]+=0.08
             else:
-                row["rank_score"]*=0.82
+                row["rank_score"]*=0.55
         # Current staff/role questions are time-sensitive. Prefer source pages
         # that explicitly carry a newer academic-year range, and down-rank
         # dated historical minutes when a current roster is available.
@@ -339,35 +353,28 @@ def search(query, limit=5):
             indexed_year=re.sub(r"\s+","",str(meta.get("academic_year") or "")).replace("–","-").replace("/","-")
             if indexed_year and expected not in indexed_year and indexed_year not in expected:
                 row["rank_score"]*=0.72
+        if requested_year_ranges:
+            year_evidence=" ".join((str(meta.get("academic_year") or ""),str(meta.get("title","")),
+                                    str(meta.get("url","")),doc))
+            found_year_ranges=_year_ranges(year_evidence)
+            if found_year_ranges and requested_year_ranges[0] not in found_year_ranges:
+                row["rank_score"]*=0.60
         rows.append(row)
-    query_lower=query.lower()
-    department_hints=((r"\bcomputer\b|\bcomp\b","computer engineering"),(r"\binformation technology\b|\bit\b","information technology"),(r"\bentc\b","electronics and telecommunication"),(r"\bcivil\b","civil engineering"),(r"\bmechanical\b|\bmech\b","mechanical engineering"),(r"\bai\s*[/&-]?\s*ml\b|\baiml\b|\bartificial intelligence and machine learning\b","artificial intelligence and machine learning"),(r"\bvlsi\b|\belectronics engineering\b","electronics engineering"))
-    expected_department=None
-    for pattern,department in department_hints:
-        if re.search(pattern,query_lower):
-            expected_department=department; break
+    requested_department=resolve_department(query)
+    expected_department=requested_department[1] if requested_department else None
     if expected_department:
-        department_rows=[row for row in rows if expected_department in row["metadata"].get("department","").lower()]
-        # Institute-wide tables (leadership rosters, councils, committees) can
-        # contain the exact department fact while their metadata is correctly
-        # tagged Institution-wide. Match the canonical name or any official
-        # department alias in the passage instead of requiring one exact full
-        # label such as "Mechanical Engineering" on every row.
-        aliases={expected_department.lower()}
-        aliases.update(alias.lower() for alias,label in DEPARTMENT_HOSTS.items() if label.lower()==expected_department.lower())
-        def mentions_department(text):
-            normalized=re.sub(r"[^a-z0-9]+"," ",(text or "").lower()).strip()
-            for alias in sorted(aliases,key=len,reverse=True):
-                alias=re.sub(r"[^a-z0-9]+"," ",alias).strip()
-                if len(alias)<3 and alias not in {"it"}: continue
-                if alias and re.search(r"(?<!\w)"+re.escape(alias)+r"(?!\w)",normalized): return True
-            return False
-        institution_rows=[row for row in rows if row["metadata"].get("department","").lower() in {"institution-wide",""} and mentions_department(row["text"])]
-        if department_rows:
-            exact_rows=[row for row in department_rows if row["metadata"].get("department","").lower()==expected_department]
-            rows=(exact_rows or department_rows)+institution_rows
-        elif institution_rows:
-            rows=institution_rows
+        for row in rows:
+            metadata_department=str(row["metadata"].get("department") or "")
+            source_department=metadata_department if metadata_department and metadata_department.casefold()!="institution-wide" else infer_department(row["metadata"].get("url",""))
+            if source_department==expected_department:
+                row["rank_score"]+=0.12
+            elif source_department=="Institution-wide":
+                # Keep college-wide material in the candidate pool. The
+                # answer-stage evidence filter decides whether its content
+                # actually supports the requested topic and labels its scope.
+                row["rank_score"]+=0.01
+            else:
+                row["rank_score"]-=0.16
     if re.search(r"\bHOD\b|head\s+of\s+department|department\s+head",query,re.I):
         aliases={expected_department.lower()} if expected_department else set()
         if expected_department:

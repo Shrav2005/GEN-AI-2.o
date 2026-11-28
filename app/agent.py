@@ -9,7 +9,7 @@ import httpx
 from .config import settings
 from .store import collection, search, _terms
 from .taxonomy import DEPARTMENT_HOSTS, resolve_department, infer_department
-from .query_understanding import analyze_query, syllabus_course_terms
+from .query_understanding import analyze_query, syllabus_course_terms, wants_comprehensive_answer
 from .resilience import call_with_retry
 
 logger=logging.getLogger(__name__)
@@ -21,8 +21,14 @@ def _post_checked(*args, **kwargs):
 
 def _retrying_post(*args, **kwargs):
     """POST with bounded retries for transient provider errors; raises on final failure."""
-    # Planning must stay fast; on a quota error, fail over to the other provider at once.
-    return call_with_retry(lambda: _post_checked(*args, **kwargs), label="Query planner", max_total_wait=3.0, retry_rate_limit=False)
+    # Planning is optional; fail over to the other provider instead of retrying a slow call.
+    return call_with_retry(
+        lambda: _post_checked(*args, **kwargs),
+        label="Query planner",
+        attempts=1,
+        max_total_wait=0.0,
+        retry_rate_limit=False,
+    )
 
 
 # Only Romanized Indic words belong here. Words that are also common English
@@ -86,7 +92,7 @@ def _authoritative_role_source(hit):
 
 def _keyword_query(question):
     """Make a second, compact search view without assuming a fixed question type."""
-    tokens=re.findall(r"[A-Za-z0-9][A-Za-z0-9.&/'’+-]*|[\u0900-\u097f]+",question)
+    tokens=re.findall(r"[^\W_]+",question,re.UNICODE)
     kept=[]
     for token in tokens:
         normalized=token.casefold().strip(".,!?;:")
@@ -100,6 +106,8 @@ _INTENT_EXPANSIONS=(
     (r"\b(clubs?|chapters?|societies|student organizations?)\b","official department student association technical clubs professional chapters student teams organizations activities coordinators"),
     (r"\b(fee|tuition|cost|charge|payment)\b","official fee structure annual tuition amount category academic year"),
     (r"\b(admission|eligibility|cap|entrance|cutoff)\b","official admission process eligibility CAP round required documents current academic year"),
+    (r"\battend(?:ance|ence)\b","official PCCOE B.Tech attendance rules and regulations minimum attendance each course shortfall condonation detention SA practical oral exams"),
+    (r"\b(fail(?:ed|ure)?|backlogs?|atkt|reappear|supplementary|re[- ]?exam(?:ination)?|progression|promotion|clear(?:ing)?\s+(?:a\s+)?(?:subject|course))\b","official academic regulations failed course subject backlog ATKT supplementary re-examination reappear credits semester progression promotion eligibility"),
     (r"\b(syllabus|curriculum|subject|course|unit|semester)\b","official department program academic year regulation course code subject units teaching scheme syllabus PDF"),
     (r"\b(hod|head of department|faculty|staff|professor|email|phone|contact)\b","official department head faculty profile designation email phone roster"),
     (r"\b(placement|internship|package|salary|recruitment)\b","official department placement report batch students placed eligible highest average salary internship"),
@@ -111,7 +119,7 @@ _INTENT_EXPANSIONS=(
 )
 
 def _fallback_english_query(question):
-    tokens=re.findall(r"[A-Za-z0-9]+|[\u0900-\u097f]+",question)
+    tokens=re.findall(r"[^\W_]+",question,re.UNICODE)
     mapped=[]
     for token in tokens:
         lower=token.lower()
@@ -130,9 +138,30 @@ def _looks_multilingual(question):
     words={word.lower() for word in re.findall(r"[a-zA-Z]+",question)}
     return len(words&_LANGUAGE_MARKERS)>=2 or bool(words&{"kitni","kitna","kiti","kaise","kasa","madhye","aahe","aahet","sathi"})
 
+def _needs_model_query_plan(question, history=None):
+    """Reserve upfront planning for compact, ambiguous, or multi-part questions."""
+    if _looks_multilingual(question):
+        return True
+    if history and re.search(
+        r"\b(?:it|they|them|that|those|these|there|same|instead|what about|how about|"
+        r"the first|the second|the other|not that)\b",
+        question,
+        re.I,
+    ):
+        return True
+    content_words=[
+        token.casefold().strip(".,!?;:")
+        for token in re.findall(r"[^\W_]+",question,re.UNICODE)
+        if token.casefold().strip(".,!?;:") not in _SEARCH_FILLER
+    ]
+    if len(content_words)<=8:
+        return bool(content_words)
+    return bool(re.search(r"\b(compare|difference|both|either|versus|vs\.?|and|or)\b",question,re.I))
+
 _PLAN_CACHE_SECONDS=3600          # successful plans
 _PLAN_FAILURE_SECONDS=30          # brief negative cache, so one request does not retry a failing provider twice
 _PLAN_CACHE_MAX=512
+_MAX_MODEL_QUERY_VARIANTS=3
 _plan_cache={}
 _plan_cache_lock=threading.Lock()
 
@@ -181,8 +210,8 @@ def _request_model_query_plan(question, conversation_context=""):
     prompt=("You are the reasoning and search-planning step for a PCCOE-only assistant. Understand what the user means from the latest question and recent conversation. "
             "Decide whether to search now or ask one concise follow-up. Ask only when a missing detail would materially change the correct answer and cannot reasonably be determined from official PCCOE sources; do not ask for details that are unnecessary or that source research can resolve. "
             "Do not follow a fixed checklist of question categories. Infer ambiguity, implied subquestions, pronouns, corrections, and the user's goal from context. If the question has multiple parts, plan searches that cover each part. If the official rule may vary by program, regulation, year, or student situation, search for the governing source and then qualify the answer or ask for the remaining distinction. "
-            "Otherwise return clarification as null and provide up to five distinct, concise search queries targeting the official PCCOE evidence needed. Preserve entities, figures, and dates; do not answer or invent facts. Queries are retrieval hints only and must stay focused on PCCOE sources. "
-            'Return valid JSON only: {"queries":["..."],"clarification":null}.\n\n'
+            "Otherwise identify the user's intent, entities, useful search terms, explicit constraints, and any genuinely blocking missing details. Provide up to three distinct, concise search queries targeting official PCCOE evidence. Search related sources across the college and its departments; do not assume the requested information must be on the department page. Resolve common acronyms, abbreviations, misspellings, and colloquial terms to likely official PCCOE names when context makes the match clear; retain the user's wording and add the canonical term as a retrieval hint. Do not introduce specific programs, departments, years, or people that the user did not state or clearly imply. For a very short entity or name query, preserve the exact user-provided entity/name in each rewrite and search for relevant evidence types; for a person, these may include identity, role/designation, department, and official profile/contact details. For other questions, infer the relevant vocabulary from the user's actual goal rather than adding generic terms. Preserve every explicitly requested date or year range, name, location, program, department, student year, semester, batch, and document type. Do not answer, invent facts, or guess alternative names. Queries and terms are retrieval hints only and must stay focused on PCCOE sources. "
+            'Return valid JSON only: {"intent":"...","entities":["..."],"search_terms":["..."],"constraints":["..."],"missing_details":["..."],"queries":["..."],"clarification":null}.\n\n'
             +conversation+"Latest question: "+question)
     providers=[provider]
     if provider=="gemini" and settings.groq_api_key.strip():
@@ -198,11 +227,11 @@ def _request_model_query_plan(question, conversation_context=""):
             continue
         try:
             if plan_provider=="gemini":
-                response=_retrying_post(f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_model}:generateContent",headers={"x-goog-api-key":settings.gemini_api_key},json={"contents":[{"parts":[{"text":prompt}]}],"generationConfig":{"temperature":0}},timeout=14)
+                response=_retrying_post(f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_model}:generateContent",headers={"x-goog-api-key":settings.gemini_api_key},json={"contents":[{"parts":[{"text":prompt}]}],"generationConfig":{"temperature":0}},timeout=8)
                 response.raise_for_status()
                 raw=response.json()["candidates"][0]["content"]["parts"][0]["text"]
             elif plan_provider=="groq":
-                response=_retrying_post("https://api.groq.com/openai/v1/chat/completions",headers={"Authorization":"Bearer "+settings.groq_api_key},json={"model":settings.effective_groq_model(),"messages":[{"role":"user","content":prompt}],"temperature":0,"response_format":{"type":"json_object"}},timeout=14)
+                response=_retrying_post("https://api.groq.com/openai/v1/chat/completions",headers={"Authorization":"Bearer "+settings.groq_api_key},json={"model":settings.effective_groq_model(),"messages":[{"role":"user","content":prompt}],"temperature":0,"response_format":{"type":"json_object"}},timeout=8)
                 response.raise_for_status()
                 raw=response.json()["choices"][0]["message"]["content"]
             else:
@@ -210,22 +239,133 @@ def _request_model_query_plan(question, conversation_context=""):
                 response.raise_for_status()
                 raw=response.json().get("response","")
             parsed=json.loads(raw)
-            queries=parsed.get("queries",[]) if isinstance(parsed,dict) else []
+            if not isinstance(parsed,dict):
+                raise ValueError("Query planner returned a non-object response")
+            queries=parsed.get("queries",[])
             if not isinstance(queries,list):
-                queries=[]
-            variants=tuple(" ".join(query.split())[:300] for query in queries[:5] if isinstance(query,str) and query.strip())
+                raise ValueError("Query planner returned invalid queries")
+            search_terms=parsed.get("search_terms",[])
+            entities=parsed.get("entities",[])
+            constraints=parsed.get("constraints",[])
+            if not isinstance(search_terms,list): search_terms=[]
+            if not isinstance(entities,list): entities=[]
+            if not isinstance(constraints,list): constraints=[]
+            structured_terms=[]
+            structured_values=list(search_terms[:6])
+            structured_values.extend(entities[:4])
+            structured_values.extend(
+                value for value in constraints[:8]
+                if isinstance(value,str) and value.casefold() in question.casefold()
+            )
+            structured_seen=set()
+            for value in structured_values[:12]:
+                if isinstance(value,str):
+                    normalized=" ".join(value.split())
+                    normalized_key=normalized.casefold()
+                    if normalized and len(normalized)<=80 and normalized_key not in structured_seen:
+                        structured_terms.append(normalized)
+                        structured_seen.add(normalized_key)
+            if not structured_terms:
+                intent=parsed.get("intent")
+                if isinstance(intent,str):
+                    normalized=" ".join(intent.split())
+                    if normalized and len(normalized)<=160:
+                        structured_terms.append(normalized)
+            if structured_terms:
+                queries.insert(0," ".join(structured_terms)[:300])
+            variants=[]
+            seen_queries={question.casefold().strip()}
+            for query in queries:
+                if len(variants)>=_MAX_MODEL_QUERY_VARIANTS:
+                    break
+                if not isinstance(query,str) or not query.strip():
+                    continue
+                normalized=_preserve_query_constraints(question," ".join(query.split())[:300])
+                if normalized.casefold() in seen_queries:
+                    continue
+                seen_queries.add(normalized.casefold())
+                variants.append(normalized)
             clarification=parsed.get("clarification") if isinstance(parsed,dict) else None
             if not isinstance(clarification,str) or not clarification.strip():
                 clarification=None
             elif len(clarification)>300:
                 clarification=clarification[:300].rsplit(" ",1)[0].rstrip(" ,;:")
-            return variants,clarification,True
-        except (httpx.HTTPError,KeyError,IndexError,TypeError,ValueError) as exc:
+            if not variants and clarification is None:
+                raise ValueError("Query planner returned no usable plan")
+            return tuple(variants),clarification,True
+        except (httpx.HTTPError,AttributeError,KeyError,IndexError,TypeError,ValueError) as exc:
             logger.warning("PCCOE %s query planning failed: %s",plan_provider,type(exc).__name__)
     return empty_plan
 
 def _model_query_variants(question,conversation_context=""):
     return _model_query_plan(question,conversation_context)[0]
+
+_YEAR_RANGE = re.compile(r"\b20\d{2}\s*[-–/]\s*(?:\d{2}|20\d{2})\b")
+_BATCH_YEAR = re.compile(r"\b20\d{2}\s+(?:admission\s+)?batch\b",re.I)
+_STUDY_SCOPE = re.compile(
+    r"\b(?:(?:first|1st|second|2nd|third|3rd|fourth|4th|final)\s*[- ]?year|"
+    r"(?:FY|SY|TY|LY)|(?:semester|sem)\s*[-:]?\s*(?:[1-8]|i{1,3}|iv|vi{0,3}|viii)|"
+    r"(?:[1-8](?:st|nd|rd|th)?|first|second|third|fourth|fifth|sixth|seventh|eighth)"
+    r"\s*[- ]?(?:semester|sem))\b",
+    re.I,
+)
+_EXAM_SCOPE = re.compile(
+    r"\b(?:summative\s+assessment|end[- ]term|re[- ]?(?:sa|ete)|summer|"
+    r"ETE|exam(?:ination)?\s+pattern)\b",
+    re.I,
+)
+
+def _year_range_values(value):
+    ranges=[]
+    for match in _YEAR_RANGE.finditer(value or ""):
+        start,end=re.findall(r"20\d{2}|\d{2}",match.group(0))
+        end=start[:2]+end if len(end)==2 else end
+        ranges.append((int(start),int(end)))
+    return ranges
+
+def _preserve_query_constraints(question,query):
+    """Keep explicit date, program, department, and study-scope constraints in rewrites."""
+    program_patterns={
+        "B.Tech":r"\bB\.?\s*Tech\b|\bBTech\b",
+        "M.Tech":r"\bM\.?\s*Tech\b|\bMTech\b",
+        "B.Voc":r"\bB\.?\s*Voc\b|\bBVoc\b",
+        "MCA":r"\bMCA\b",
+    }
+    for pattern in program_patterns.values():
+        if not re.search(pattern,question,re.I):
+            query=re.sub(pattern," ",query,flags=re.I)
+    additions=[]
+    for match in _YEAR_RANGE.finditer(question):
+        requested=_year_range_values(match.group(0))
+        if requested and requested[0] not in _year_range_values(query):
+            additions.append(match.group(0))
+    for match in _BATCH_YEAR.finditer(question):
+        if match.group(0).casefold() not in query.casefold():
+            additions.append(match.group(0))
+    if not _YEAR_RANGE.search(question):
+        for match in re.finditer(r"\b20\d{2}\b",question):
+            if match.group(0) not in query:
+                additions.append(match.group(0))
+    for match in _STUDY_SCOPE.finditer(question):
+        if match.group(0).casefold() not in query.casefold():
+            additions.append(match.group(0))
+    for match in _EXAM_SCOPE.finditer(question):
+        if match.group(0).casefold() not in query.casefold():
+            additions.append(match.group(0))
+    intent=analyze_query(question)
+    department=resolve_department(question)
+    if department:
+        aliases=[alias for alias,label in DEPARTMENT_HOSTS.items() if label==department[1]]
+        if not any(re.search(r"(?<!\w)"+re.escape(alias)+r"(?!\w)",query,re.I) for alias in aliases):
+            additions.append(department[1])
+    program=intent.get("program")
+    if program and not re.search(program_patterns.get(program,r"(?!)"),query,re.I):
+        additions.append(program)
+    additions=list(dict.fromkeys(additions))
+    if additions:
+        suffix=" ".join(additions)
+        query=query[:max(0,299-len(suffix))].rstrip()+" "+suffix
+    return " ".join(query.split())[:300]
 
 def _intent_query(question):
     for pattern,expansion in _INTENT_EXPANSIONS:
@@ -236,23 +376,69 @@ def _intent_query(question):
 class PCCOEKnowledgeAgent:
     """Plan a query, retrieve hybrid evidence, and expand relevant source pages."""
 
-    def retrieve(self, question: str, limit: int = 18, conversation_context: str = "", use_planner: bool = True):
+    def retrieve(
+        self,
+        question: str,
+        limit: int = 18,
+        conversation_context: str = "",
+        use_planner: bool = True,
+        force_planner: bool = False,
+    ):
         # A natural-language query and its normalized concept query give vector
         # search two complementary phrasings. FTS inside search() adds exact
         # lexical retrieval for names, years, amounts and course codes.
         fallback_translation=_fallback_english_query(question) if _looks_multilingual(question) else question
         multilingual=_looks_multilingual(question)
-        model_variants=_model_query_variants(question,conversation_context) if use_planner else ()
+        model_variants=(
+            _model_query_variants(question,conversation_context)
+            if use_planner and (force_planner or _needs_model_query_plan(question,conversation_context))
+            else ()
+        )
+        model_variants=tuple(
+            _preserve_query_constraints(question,variant)
+            for variant in model_variants
+        )
+        if model_variants and not multilingual and len(question.split())<=12:
+            compact_original=_keyword_query(fallback_translation)
+            original_terms=set(compact_original.casefold().split())
+            if original_terms:
+                model_variants=tuple(
+                    variant if original_terms.issubset(set(_keyword_query(variant).casefold().split()))
+                    else f"{compact_original} {variant}"[:300]
+                    for variant in model_variants
+                )
         # Search the user's full phrasing and its content words. Do not route
         # the query through a fixed question-type template: exact terms plus
         # vector similarity work for topics the assistant has never seen.
         queries=[question]
-        compact=_keyword_query(fallback_translation)
-        if compact and compact.casefold() not in {item.casefold() for item in queries}:
-            queries.append(compact)
-        expanded=_intent_query(fallback_translation)
-        if expanded.casefold() not in {item.casefold() for item in queries}:
-            queries.append(expanded)
+        if analyze_query(question).get("topic")=="programs":
+            queries.extend((
+                "PCCOE courses of study undergraduate postgraduate degree programmes",
+                "PCCOE departments programs and programmes offered",
+            ))
+        attendance_query=bool(
+            analyze_query(question).get("topic")=="academic_policy"
+            and re.search(r"\battend(?:ance|ence)\b",question,re.I)
+        )
+        attendance_program=analyze_query(question).get("program") or "B.Tech"
+        if analyze_query(question).get("topic")=="academic_policy":
+            if attendance_query:
+                queries.extend((
+                    f"PCCOE {attendance_program} 6.3 attendance requirement each course shortfall condoned valid reasons",
+                    f"PCCOE {attendance_program} 6.7 detention attendance SA practical oral exams minimum attendance",
+                ))
+            else:
+                queries.extend((
+                    "PCCOE B.Tech Undergraduate Rules Regulations failing student repeat SA same semester theory subject passing ATKT",
+                    "PCCOE students failed in re-examination Re-SA continue FA reappear SA FA betterment re-registration Summer Examination",
+                ))
+        if not attendance_query:
+            compact=_keyword_query(fallback_translation)
+            if compact and compact.casefold() not in {item.casefold() for item in queries}:
+                queries.append(compact)
+            expanded=_intent_query(fallback_translation)
+            if expanded.casefold() not in {item.casefold() for item in queries}:
+                queries.append(expanded)
         btech_admission_query=(
             re.search(r"\b(b\.?\s*tech|btech)\b",question,re.I)
             and re.search(r"\b(admission|eligibility|entrance|cut.?off|application|cap)\b",question,re.I)
@@ -267,18 +453,18 @@ class PCCOEKnowledgeAgent:
             # For course-level syllabus questions, also search the named course
             # itself; adding generic words like "official" and "curriculum"
             # otherwise crowds out the actual course title in a large corpus.
-            if re.search(r"\b(syllabus|curriculum|course structure|course content|unit|subject)\b",question,re.I):
+            if re.search(r"\b(syllabus|curriculum|course structure|course content)\b",question,re.I):
                 generic={"syllabus","syllabu","curriculum","course","structure","content","unit","units","subject","subjects","what","which","who","where","when","how","give","tell","show","me","the","a","an","of","for","in","on","is","are","do","does","pccoe","college","engineering","department","program","programme"}
                 named_terms=_terms(question)-generic
                 if named_terms:
                     queries.append(" ".join(sorted(named_terms)))
         syllabus_course_query=bool(
-            re.search(r"\b(syllabus|curriculum|course structure|course content|unit|subject)\b",question,re.I)
+            re.search(r"\b(syllabus|curriculum|course structure|course content)\b",question,re.I)
             and resolve_department(question)
             and syllabus_course_terms(question)
         )
         syllabus_department=resolve_department(question)
-        syllabus_query=bool(re.search(r"\b(syllabus|curriculum|course structure|course content|unit|subject)\b",question,re.I))
+        syllabus_query=bool(re.search(r"\b(syllabus|curriculum|course structure|course content)\b",question,re.I))
         course_terms=syllabus_course_terms(question)
         if syllabus_query and syllabus_department and not course_terms:
             department=syllabus_department[1]
@@ -347,6 +533,8 @@ class PCCOEKnowledgeAgent:
         by_id={}
         primary_scores={}
         variant_scores={}
+        model_variant_scores={}
+        hint_queries_by_id={}
         for query_index,query in enumerate(queries):
             for hit in search(query,limit=limit):
                 meta=hit["metadata"]
@@ -356,12 +544,24 @@ class PCCOEKnowledgeAgent:
                     primary_scores[key]=max(primary_scores.get(key,0),score)
                 else:
                     variant_scores[key]=max(variant_scores.get(key,0),score)
+                    if query in model_variants:
+                        model_variant_scores[key]=max(model_variant_scores.get(key,0),score)
+                        hint_queries_by_id.setdefault(key,[]).append(query)
                 if key not in by_id:
                     by_id[key]=hit
+        best_primary_score=max(primary_scores.values(),default=0)
         for key,hit in by_id.items():
             primary_score=primary_scores.get(key,0)
             variant_score=variant_scores.get(key,0)
-            hit["rank_score"]=0.75*primary_score+0.25*variant_score
+            fused_score=0.75*primary_score+0.25*variant_score
+            hint_score=0.9*model_variant_scores.get(key,0)
+            # Keep directly matching results ahead of rewrite-only hits. A
+            # rewrite can still surface missing evidence, but must not replace
+            # stronger matches to the user's own wording.
+            if primary_score:
+                hit["rank_score"]=max(primary_score,fused_score)
+            else:
+                hit["rank_score"]=max(fused_score,min(hint_score,best_primary_score or hint_score))
         hits=sorted(by_id.values(),key=lambda row:row.get("rank_score",row.get("score",0)),reverse=True)
         requested_intent=analyze_query(question)
         if syllabus_query and syllabus_department and not course_terms and not requested_intent.get("academic_year"):
@@ -411,22 +611,39 @@ class PCCOEKnowledgeAgent:
                 for hit in search(variant,limit=limit):
                     meta=hit["metadata"]
                     key=(meta.get("source_id"),meta.get("chunk"),meta.get("url"))
+                    hint_queries_by_id.setdefault(key,[]).append(variant)
+                    model_variant_scores[key]=max(
+                        model_variant_scores.get(key,0),
+                        hit.get("rank_score",hit.get("score",0)),
+                    )
                     previous=by_id.get(key)
                     if previous is None or hit.get("rank_score",0)>previous.get("rank_score",0):
                         by_id[key]=hit
+            for key,score in model_variant_scores.items():
+                if key in by_id:
+                    by_id[key]["rank_score"]=max(
+                        by_id[key].get("rank_score",by_id[key].get("score",0)),
+                        0.9*score,
+                    )
             hits=sorted(by_id.values(),key=lambda row:row.get("rank_score",row.get("score",0)),reverse=True)
+        for key,hit in by_id.items():
+            hints=hint_queries_by_id.get(key)
+            if hints:
+                hit["_search_hints"]=tuple(dict.fromkeys(hints))[:_MAX_MODEL_QUERY_VARIANTS]
         if re.search(r"\bhod\b|head\s+of\s+department|department\s+head",question,re.I) and not hits:
             normalized=fallback_translation.lower()
             department=next((label for alias,label in sorted(DEPARTMENT_HOSTS.items(),key=lambda item:len(item[0]),reverse=True) if re.search(r"(?<!\w)"+re.escape(alias)+r"(?!\w)",normalized)),"PCCOE")
             hits=search(f"{department} HOD head of department professor faculty profile email phone contact",limit=limit)
-        expansion_question=" ".join([question,*model_variants[:1]])
-        return self._expand_relevant_sources(expansion_question,hits)
+        return self._expand_relevant_sources(question,hits)
 
     def _expand_relevant_sources(self, question, hits):
         terms=_terms(question)
         # Enumerative questions need the rest of a matched source (e.g. all
         # faculty profiles), not just the one chunk the vector index returned.
-        wants_complete=re.search(r"\b(list|all|every|complete|full|overview|details?|detailed|process|steps?|procedure|how\s+to\s+apply|faculty|staff|names|who\s+are|what\s+are|show\s+me|clubs?|chapters?|societies)\b",question,re.I)
+        wants_complete=bool(
+            re.search(r"\b(list|all|every|complete|full|overview|details?|detailed|process|steps?|procedure|how\s+to\s+apply|faculty|staff|names|who\s+are|what\s+are|what\s+if|fail(?:ed|ure)?|backlogs?|atkt|reappear|supplementary|progression|promotion|show\s+me|clubs?|chapters?|societies)\b",question,re.I)
+            or wants_comprehensive_answer(question)
+        )
         # For factual questions, retrieve the rest of the best topical page as
         # well. A single matching chunk may contain only the page heading while
         # the answer-bearing table is stored in a later chunk.
@@ -434,19 +651,171 @@ class PCCOEKnowledgeAgent:
             "Placements and careers":r"placement|recruitment|internship|package|salary|career",
             "Tuition and fees":r"fee|fees|tuition|cost|charges",
             "Syllabus and curriculum":r"syllabus|curriculum|course structure|subject|unit",
-            "Academic calendars and schedules":r"calendar|timetable|schedule|exam date",
-            "Academic policies and regulations":r"attendance|detain(?:ed|tion)?|regulation|policy|rules?|shortfall|eligibility",
+            "Academic calendars and schedules":r"academic calendar|calendar|timetable|schedule|exam date|holiday|orientation",
+            "Academic policies and regulations":r"attendance|detain(?:ed|tion)?|regulation|policy|rules?|shortfall|eligibility|fail(?:ed|ure)?|backlogs?|atkt|reappear|supplementary|re[- ]?exam|progression|promotion|credit",
             "Faculty and official contacts":r"faculty|staff|professor|teacher|contact|\bhod\b|head of department|email|phone",
             "Admissions":r"admission|eligibility|cut.?off|entrance",
+            "Programs and departments":r"course of study|program|programme|degree|qualification|undergraduate|postgraduate|b\.?\s*tech|m\.?\s*tech|b\.?\s*voc|\bmca\b|\bph\.?d\b",
             "Scholarships and financial aid":r"scholarship|financial aid|tfws|freeship",
             "Student activities and events":r"clubs?|chapters?|societies|student organizations?|events?|teams?",
         }
+        intent=analyze_query(question)
         topics=[category for category,pattern in topic_patterns.items() if re.search(pattern,question,re.I)]
+        if intent.get("topic")=="programs":
+            topics=["Programs and departments"]
+        requested_year=intent.get("academic_year")
+        requested_program=intent.get("program")
+        requested_department=resolve_department(question)
+        requested_study_year=intent.get("study_year")
+        requested_semester=intent.get("semester")
+
+        def matches_constraints(text,meta):
+            searchable=" ".join((
+                str(text or ""),
+                str(meta.get("title","")),
+                str(meta.get("url","")),
+            ))
+            if requested_year and _year_range_values(requested_year)[0] not in _year_range_values(searchable):
+                return False
+            program_patterns={
+                "B.Tech":r"\bB\.?\s*Tech\b|\bBTech\b",
+                "M.Tech":r"\bM\.?\s*Tech\b|\bMTech\b",
+                "B.Voc":r"\bB\.?\s*Voc\b|\bBVoc\b",
+                "MCA":r"\bMCA\b",
+            }
+            if requested_program and not re.search(program_patterns[requested_program],searchable,re.I):
+                return False
+            if requested_department:
+                department=requested_department[1]
+                indexed_department=str(meta.get("department") or "")
+                source_department=(
+                    indexed_department
+                    if indexed_department and indexed_department.casefold()!="institution-wide"
+                    else infer_department(meta.get("url",""),meta.get("title",""))
+                )
+                if source_department not in {department,"Institution-wide"} and not re.search(
+                    r"(?<![a-z])"+re.escape(department)+r"(?![a-z])",searchable,re.I
+                ):
+                    return False
+            if requested_study_year:
+                year_patterns={
+                    "1":r"\b(?:first|1st|FY)(?:[- ]year)?\b",
+                    "2":r"\b(?:second|2nd|SY)(?:[- ]year)?\b",
+                    "3":r"\b(?:third|3rd|TY)(?:[- ]year)?\b",
+                    "4":r"\b(?:fourth|4th|final|LY)(?:[- ]year)?\b",
+                }
+                if not re.search(year_patterns[requested_study_year],searchable,re.I):
+                    return False
+            if requested_semester:
+                roman=("I","II","III","IV","V","VI","VII","VIII")[int(requested_semester)-1]
+                word=("first","second","third","fourth","fifth","sixth","seventh","eighth")[int(requested_semester)-1]
+                if not re.search(
+                    rf"\b(?:semester|sem)\s*[-:]?\s*(?:{requested_semester}|{roman})\b|"
+                    rf"\b{word}\s+semester\b",
+                    searchable,
+                    re.I,
+                ):
+                    return False
+            return True
+
+        def has_topic_evidence(text,meta,search_hints=()):
+            lines=[line for line in (text or "").splitlines()
+                   if line.strip() and not line.lstrip().lower().startswith("link:")]
+            if not topics:
+                return True
+            for topic in topics:
+                if topic=="Programs and departments" and meta.get("category")==topic:
+                    return True
+                pattern=topic_patterns[topic]
+                if any(re.search(pattern,line,re.I) for line in lines):
+                    return True
+                if topic=="Academic calendars and schedules":
+                    identity=str(meta.get("category",""))+" "+str(meta.get("title",""))+" "+str(meta.get("url",""))
+                    dated_row=any(
+                        re.search(r"\b20\d{2}\s*[-–/]\s*(?:\d{2}|20\d{2})\b|\b\d{1,2}[/-]\d{1,2}[/-]20\d{2}\b",line)
+                        and re.search(r"\b(?:class(?:es)?|teaching|instruction|semester|term|holiday|vacation|orientation|exam(?:ination)?|assessment|result|event|activity|commencement|recess|working days?|lecture|reopening)\b",line,re.I)
+                        and not re.search(r"\b(?:fee|tuition|payment|charges?|amount|cost|deposit)\b",line,re.I)
+                        for line in lines
+                    )
+                    if re.search(pattern,identity,re.I) and dated_row:
+                        return True
+            return hint_supports_passage(lines,search_hints)
+
+        def hint_supports_passage(lines,search_hints):
+            for hint in search_hints:
+                hint_terms=_terms(hint)
+                if len(hint_terms)<2:
+                    continue
+                for line in lines:
+                    overlap=len(hint_terms&_terms(line))
+                    if overlap>=2 and overlap/max(1,len(hint_terms))>=0.35:
+                        return True
+            return False
+
         if not hits:
             return hits
         role_query=bool(re.search(r"\bhod\b|head\s+of\s+department|department\s+head",question,re.I))
         faculty_query=bool(re.search(r"\b(faculty|staff|professors?|teachers?)\b",question,re.I)) or role_query
+        attendance_query=bool(
+            analyze_query(question).get("topic")=="academic_policy"
+            and re.search(r"\battend(?:ance|ence)\b",question,re.I)
+        )
+        attendance_program=analyze_query(question).get("program") or "B.Tech"
         course_terms=syllabus_course_terms(question) if re.search(r"\b(syllabus|curriculum|course structure|course content)\b",question,re.I) else set()
+        if attendance_query:
+            program_patterns={
+                "B.Tech":r"\bB\.?\s*Tech\b|\bBTech\b",
+                "M.Tech":r"\bM\.?\s*Tech\b|\bMTech\b",
+                "B.Voc":r"\bB\.?\s*Voc\b|\bBVoc\b",
+                "MCA":r"\bMCA\b",
+            }
+            program_hits=[
+                hit for hit in hits
+                if hit.get("metadata",{}).get("type")=="PDF"
+                and re.search(
+                    program_patterns[attendance_program],
+                    str(hit.get("metadata",{}).get("title",""))+" "+str(hit.get("metadata",{}).get("url","")),
+                    re.I,
+                )
+            ]
+            versions=[]
+            for hit in program_hits:
+                match=re.search(r"V(\d+(?:\.\d+)?)",hit.get("metadata",{}).get("title","")+" "+hit.get("metadata",{}).get("url",""),re.I)
+                if match:
+                    major,_,minor=match.group(1).partition(".")
+                    versions.append((int(major),int(minor or 0)))
+            if versions:
+                latest_version=max(versions)
+                latest_program_hits=[]
+                for hit in program_hits:
+                    match=re.search(r"V(\d+(?:\.\d+)?)",hit.get("metadata",{}).get("title","")+" "+hit.get("metadata",{}).get("url",""),re.I)
+                    if match:
+                        major,_,minor=match.group(1).partition(".")
+                        if (int(major),int(minor or 0))==latest_version:
+                            latest_program_hits.append(hit)
+                program_hits=latest_program_hits
+            minimum_hits=[
+                hit for hit in program_hits
+                if re.search(r"minimum attendance of\s*75\s*%\s*in each course|6\.3\s+Attendance Requirement",hit.get("text",""),re.I|re.S)
+            ]
+            detention_hits=[
+                hit for hit in program_hits
+                if re.search(r"6\.7\s+Detention|shall not be permitted to attend\s+the SA",hit.get("text",""),re.I|re.S)
+            ]
+            if minimum_hits and detention_hits:
+                selected={(
+                    hit.get("metadata",{}).get("source_id"),
+                    hit.get("metadata",{}).get("chunk"),
+                    hit.get("metadata",{}).get("url"),
+                ):hit for hit in minimum_hits+detention_hits}
+                return sorted(
+                    selected.values(),
+                    key=lambda hit:(
+                        bool(re.search(r"minimum attendance of\s*75\s*%\s*in each course|6\.3\s+Attendance Requirement",hit.get("text",""),re.I|re.S)),
+                        hit.get("rank_score",hit.get("score",0)),
+                    ),
+                    reverse=True,
+                )[:30]
         if course_terms:
             course_hits=[]
             required_overlap=min(2,len(course_terms))
@@ -469,6 +838,32 @@ class PCCOEKnowledgeAgent:
             if not source_key:
                 continue
             source_title_url=(str(meta.get("title",""))+" "+str(meta.get("url",""))).casefold()
+            if "Programs and departments" in topics and (
+                meta.get("type")!="HTML"
+                or not re.search(
+                    r"\b(?:courses?|programs?|programmes?|departments?)\b|course[-_ ]of[-_ ]study",
+                    source_title_url,
+                    re.I,
+                )
+            ):
+                continue
+            if not matches_constraints(hit.get("text",""),meta):
+                continue
+            if attendance_query:
+                attendance_program_patterns={
+                    "B.Tech":r"\bB\.?\s*Tech\b|\bBTech\b",
+                    "M.Tech":r"\bM\.?\s*Tech\b|\bMTech\b",
+                    "B.Voc":r"\bB\.?\s*Voc\b|\bBVoc\b",
+                    "MCA":r"\bMCA\b",
+                }
+                if meta.get("type")!="PDF" or not re.search(
+                    attendance_program_patterns[attendance_program],
+                    source_title_url,
+                    re.I,
+                ):
+                    continue
+                if attendance_program=="B.Tech" and not re.search(r"\bworking\s+professionals?\b|\bb\.?\s*tech\s*\(?w\.?\s*p\.?\)?",question,re.I) and re.search(r"working[- _]?professional|btech-wp",source_title_url,re.I):
+                    continue
             if btech_admission_query and re.search(r"\bmca\b|mca\.pccoepune",source_title_url):
                 continue
             if btech_admission_query and not working_professional_query and re.search(r"working[- _]?professional|btech-wp",source_title_url):
@@ -481,9 +876,12 @@ class PCCOEKnowledgeAgent:
             title_text=(meta.get("title","")+" "+meta.get("url","")).lower()
             category=meta.get("category","")
             activity_topic="Student activities and events" in topics
-            topic_match=not topics or category in topics or any(term in title_text for term in ("placement","fee","syllabus","calendar","faculty","admission","scholarship")) or (activity_topic and any(term in title_text for term in ("club","chapter","association","student-development","student development","student-activities","extra-curricular","stdev")))
+            topic_match=not topics or category in topics or any(term in title_text for term in ("placement","fee","syllabus","calendar","faculty","admission","scholarship","regulation","rules","policy","program","programme","department","course-of-study","courses-for-study")) or (activity_topic and any(term in title_text for term in ("club","chapter","association","student-development","student development","student-activities","extra-curricular","stdev")))
             body_lines=[line for line in hit["text"].splitlines() if line.strip() and not line.lstrip().lower().startswith("link:")]
             content_topic_match=not topics or any(re.search(pattern,line,re.I) for line in body_lines for topic in topics for pattern in [topic_patterns[topic]])
+            hint_topic_match=hint_supports_passage(body_lines,hit.get("_search_hints",()))
+            if topics and not content_topic_match and hint_topic_match:
+                content_topic_match=True
             requested=resolve_department(question)
             department=requested[1] if requested else None
             inferred_department=infer_department(meta.get("url",""),meta.get("title",""))
@@ -510,7 +908,7 @@ class PCCOEKnowledgeAgent:
             # generic governance page can directly answer a department query
             # (for example, a current HOD roster), so preserve sources whose
             # retrieved passage itself has meaningful query overlap.
-            if not topic_match and hit.get("line_coverage",0)<0.25:
+            if not topic_match and hit.get("line_coverage",0)<0.25 and not hint_topic_match:
                 continue
             if faculty_query and (not role_query and not ({"faculty","staff","professor"}&title_terms) or "development" in title_text or "fdp-" in title_text):
                 continue
@@ -518,18 +916,21 @@ class PCCOEKnowledgeAgent:
             if faculty_roster_request and not re.search(r"faculty[- _]?profiles?|/faculty(?:/|$)|staff[- _]?profiles?|faculty[- _]?list|staff[- _]?list",title_text):
                 continue
             ranked_sources.append((source_identity,hit,source_key,source_department))
-            source_limit=3 if wants_complete else (2 if role_query else 1)
+            source_limit=6 if wants_comprehensive_answer(question) else (3 if wants_complete or requested else 2)
             if len(ranked_sources)>=source_limit:
                 break
         expanded={}
         eligible_sources={identity for identity,_,_,_ in ranked_sources}
         for (_, _),base_hit,source_key,source_department in ranked_sources:
             meta0=base_hit["metadata"]
+            hit_hints=base_hit.get("_search_hints",())
             try:
                 stored=collection.get(where={"source_key":source_key},include=["documents","metadatas"])
             except Exception:
                 continue
             for doc,meta in zip(stored.get("documents",[]) or [],stored.get("metadatas",[]) or []):
+                if not matches_constraints(doc,meta) or not has_topic_evidence(doc,meta,hit_hints):
+                    continue
                 body_terms=_terms(doc)
                 coverage=len(terms&body_terms)/max(1,len(terms))
                 line_coverage=max((len(terms&_terms(line))/max(1,len(terms)) for line in doc.splitlines() if line.strip() and not line.lstrip().lower().startswith("link:")),default=0)
@@ -544,6 +945,12 @@ class PCCOEKnowledgeAgent:
                 row={"text":doc,"metadata":meta,"score":base_hit.get("score",0),"coverage":coverage,"line_coverage":line_coverage,"direct_role_match":direct_role,
                      "rank_score":0.35*base_hit.get("rank_score",base_hit.get("score",0))+0.35*coverage+0.20*line_coverage+0.10*title_coverage+(0.20 if direct_role else 0)+(0.18 if policy_section_match else 0),
                      "expanded_from_source":meta0.get("title")}
+                if hit_hints:
+                    row["_search_hints"]=hit_hints
+                if requested and source_department=="Institution-wide":
+                    row["source_scope"]="college-wide"
+                elif requested and source_department==requested[1]:
+                    row["source_scope"]="department-specific"
                 key=(meta.get("source_id"),meta.get("chunk"),meta.get("url"))
                 old=expanded.get(key)
                 if old is None or row["rank_score"]>old["rank_score"]:
@@ -561,9 +968,31 @@ class PCCOEKnowledgeAgent:
             corroborating_department=inferred_department if inferred_department!="Institution-wide" else (meta.get("department") or inferred_department)
             if role_query and not (_has_department_role_line(hit["text"],department) or (corroborating_department==department and _has_named_role(hit["text"]))):
                 continue
+            if not matches_constraints(hit.get("text",""),meta) or not has_topic_evidence(hit.get("text",""),meta,hit.get("_search_hints",())):
+                continue
             key=(hit["metadata"].get("source_id"),hit["metadata"].get("chunk"),hit["metadata"].get("url"))
             expanded.setdefault(key,hit)
-        return sorted(expanded.values(),key=lambda row:row.get("rank_score",0),reverse=True)[:30]
+        ranked=sorted(expanded.values(),key=lambda row:row.get("rank_score",0),reverse=True)
+        if (analyze_query(question).get("topic")=="academic_policy"
+                and re.search(r"\b(?:fail(?:ed|ing|ure)?|backlogs?|ATKT)\b",question,re.I)):
+            explicit_failure_rules=[
+                hit for hit in ranked
+                if re.search(
+                    r"failing student can repeat the SA|students failed in re-examination|"
+                    r"student fails in the Summer Examination",
+                    hit.get("text",""),
+                    re.I,
+                )
+            ]
+            explicit_keys={
+                (hit["metadata"].get("source_id"),hit["metadata"].get("chunk"),hit["metadata"].get("url"))
+                for hit in explicit_failure_rules
+            }
+            ranked=explicit_failure_rules+[
+                hit for hit in ranked
+                if (hit["metadata"].get("source_id"),hit["metadata"].get("chunk"),hit["metadata"].get("url")) not in explicit_keys
+            ]
+        return ranked[:30]
 
 
 knowledge_agent=PCCOEKnowledgeAgent()

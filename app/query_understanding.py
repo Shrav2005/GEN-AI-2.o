@@ -21,9 +21,63 @@ _SYLLABUS_LEVEL = re.compile(
     r"\b[1-8](?:st|nd|rd|th)\s*(?:semester|sem)\b",
     re.I,
 )
+_STUDY_YEAR = re.compile(
+    r"\b(first|1st|second|2nd|third|3rd|fourth|4th|final)\s*[- ]?\s*year\b|"
+    r"\b(FY|SY|TY|LY)\b",
+    re.I,
+)
+_SEMESTER = re.compile(
+    r"\b(?:semester|sem)\s*[-:]?\s*([1-8]|i{1,3}|iv|vi{0,3}|viii)\b|"
+    r"\b(first|second|third|fourth|fifth|sixth|seventh|eighth)\s+semester\b|"
+    r"\b([1-8])(?:st|nd|rd|th)\s*[- ]?(?:semester|sem)\b",
+    re.I,
+)
+_PROGRAM_OFFERING_OBJECT = re.compile(r"\b(?:courses?|programs?|programmes?|degrees?|qualifications?)\b", re.I)
+_PROGRAM_OFFERING_ACTION = re.compile(
+    r"\b(?:offer(?:s|ed)?|provide(?:s|d)?|run(?:s|ning)?|available|study\s+at)\b",
+    re.I,
+)
+
+def _is_program_offerings_query(question: str):
+    """Distinguish institution-level offerings from subjects in a curriculum."""
+    if not _PROGRAM_OFFERING_OBJECT.search(question):
+        return False
+    if _PROGRAM_OFFERING_ACTION.search(question):
+        return True
+    return bool(
+        re.search(r"\b(?:what|which|list|show)\b", question, re.I)
+        and re.search(r"\b(?:PCCOE|college|institute|university)\b", question, re.I)
+        and not re.search(r"\b(?:syllabus|curriculum|subject|unit|semester)\b", question, re.I)
+    )
+
+def _is_enumerative_query(question: str):
+    """Identify broad list requests expressed as a question, not only 'list all'."""
+    return bool(re.search(
+        r"\b(?:what|which|list|show)\b.{0,100}\b(?:offer(?:s|ed)?|provide(?:s|d)?|"
+        r"available|include(?:s|d)?|consist(?:s|ed)?\s+of|feature(?:s|d)?)\b",
+        question or "",
+        re.I,
+    ))
+
+def _academic_scope(question: str):
+    year_match=_STUDY_YEAR.search(question)
+    year_values={"first":"1","1st":"1","fy":"1","second":"2","2nd":"2","sy":"2",
+                 "third":"3","3rd":"3","ty":"3","fourth":"4","4th":"4","ly":"4","final":"4"}
+    year_token=next((group for group in year_match.groups() if group),None) if year_match else None
+    study_year=year_values.get(year_token.casefold()) if year_token else None
+    semester_match=_SEMESTER.search(question)
+    semester_values={
+        "1":"1","i":"1","first":"1","2":"2","ii":"2","second":"2",
+        "3":"3","iii":"3","third":"3","4":"4","iv":"4","fourth":"4",
+        "5":"5","v":"5","fifth":"5","6":"6","vi":"6","sixth":"6",
+        "7":"7","vii":"7","seventh":"7","8":"8","viii":"8","eighth":"8",
+    }
+    semester_token=next((group for group in semester_match.groups() if group),None) if semester_match else None
+    semester=semester_values.get(semester_token.casefold()) if semester_token else None
+    return study_year,semester
 
 def _program_label(question: str):
-    matches=list(re.finditer(r"\b(b\.?\s*tech|btech|m\.?\s*tech|mtech|mca)\b",question,re.I))
+    matches=list(re.finditer(r"\b(b\.?\s*tech|btech|m\.?\s*tech|mtech|b\.?\s*voc|bvoc|mca)\b",question,re.I))
     positive=[]
     for match in matches:
         before=question[max(0,match.start()-40):match.start()]
@@ -32,8 +86,19 @@ def _program_label(question: str):
     if positive:
         selected=positive[-1].group(0).casefold()
         if selected=="mca": return "MCA"
+        if "voc" in selected: return "B.Voc"
         return "M.Tech" if selected.startswith("m") else "B.Tech"
-    return "B.Tech" if re.search(r"\bengineering\b",question,re.I) and syllabus_course_terms(question) else None
+    engineering_syllabus=(
+        re.search(r"\bengineering\b",question,re.I)
+        and re.search(r"\b(syllabus|curriculum|course structure|course outline|course content)\b",question,re.I)
+        and _SYLLABUS_LEVEL.search(question)
+    )
+    engineering_course_context=(
+        re.search(r"\bengineering\b",question,re.I)
+        and re.search(r"\b(syllabus|curriculum|course structure|course outline|course content)\b",question,re.I)
+        and syllabus_course_terms(question)
+    )
+    return "B.Tech" if engineering_syllabus or engineering_course_context else None
 
 def detect_fee_subtopic(question: str):
     value=question.lower()
@@ -57,15 +122,19 @@ def analyze_query(question: str):
     if not topic:
         if re.search(r"\b(admission|eligibility|entrance|cut.?off|application|cap round)\b",question,re.I): topic="admissions"
         elif re.search(r"\b(syllabus|curriculum|course structure|course content)\b",question,re.I): topic="syllabus"
+        elif _is_program_offerings_query(question): topic="programs"
+        elif re.search(r"\b(attend(?:ance|ence)|shortfall|detain(?:ed|tion)?|fail(?:ed|ure)?|backlogs?|atkt|reappear|supplementary|re[- ]?exam(?:ination)?|progression|promotion|clear(?:ing)?\s+(?:a\s+)?(?:subject|course))\b",question,re.I): topic="academic_policy"
         elif re.search(r"\b(hod|head of department|faculty|staff|professor)\b",question,re.I): topic="faculty"
         elif re.search(r"\b(placement|placements|package|recruitment|internship)\b",question,re.I): topic="placements"
-        elif re.search(r"\b(exam|examination|timetable|calendar|schedule)\b",question,re.I): topic="exams"
+        elif re.search(r"\b(calendar|timetable|time\s*table|schedule)\b",question,re.I): topic="schedules"
+        elif re.search(r"\b(exam|examination|assessment|pattern)\b",question,re.I): topic="exams"
         elif re.search(r"\b(clubs?|chapters?|societies|student organizations?)\b",question,re.I): topic="activities"
     requested=[]
     if fee_related: requested=["amount","fee_breakdown"]
-    elif re.search(r"\b(list|all|every|who are|names)\b",question,re.I): requested=["complete_list"]
+    elif re.search(r"\b(list|all|every|who are|names)\b",question,re.I) or topic=="programs" or _is_enumerative_query(question): requested=["complete_list"]
     elif topic: requested=["direct_answer"]
     program=_program_label(question)
+    study_year,semester=_academic_scope(question)
     entities=["PCCOE"] if re.search(r"pccoe|pccoepune|college",question,re.I) else []
     if department: entities.append(department[1])
     if program: entities.append(program)
@@ -78,9 +147,21 @@ def analyze_query(question: str):
         "department":department[1] if department else None,
         "program":program,
         "academic_year":extract_academic_year(question),
+        "study_year":study_year,
+        "semester":semester,
         "requested_information":requested,
         "required_evidence_type":"official_fee_source" if fee_related else ("official_pccoe_source" if topic else "general_or_clarify"),
     }
+
+def wants_comprehensive_answer(question: str):
+    """Detect explicit requests for a broad, evidence-backed overview."""
+    return bool(re.search(
+        r"\b(?:all|everything|complete|comprehensive|overview|summary|summari[sz]e|"
+        r"detailed overview|in detail|full (?:list|details|overview)|tell me about|"
+        r"what are (?:all|the) .{0,40} details?)\b",
+        question or "",
+        re.I,
+    ) or _is_enumerative_query(question or "") or _is_program_offerings_query(question or ""))
 
 def syllabus_course_terms(question: str):
     """Return the named course phrase, excluding degree and department scope."""
@@ -98,7 +179,7 @@ def syllabus_course_terms(question: str):
                 if label==department[1]:
                     phrase=re.sub(r"(?<!\w)"+re.escape(alias)+r"(?!\w)"," ",phrase,flags=re.I)
         terms=set(re.findall(r"[a-z0-9]+",phrase.casefold()))
-        terms-={"pccoe","college","engineering","department","program","programme","course","syllabus","curriculum","structure","content","subject","unit","units","year","semester","sem"}
+        terms-={"pccoe","college","engineering","department","program","programme","course","syllabus","curriculum","structure","content","subject","unit","units","year","semester","sem","first","second","third","fourth","final","1st","2nd","3rd","4th"}
     else:
         stop_words={
             "a","an","the","is","are","of","for","from","in","at","about","during","and","or",
@@ -127,18 +208,12 @@ def clarify_if_underspecified(question: str, contextual_question: str = ""):
     if (intent.get("topic")=="admissions" and not intent.get("program")
             and not re.search(r"\b(international|working professionals?|direct second year|lateral entry)\b",value,re.I)):
         return "Which PCCOE admission route do you mean—B.Tech first year through CAP, direct second year/against CAP, B.Tech for working professionals, M.Tech, MCA, or international admissions?"
+    department=intent.get("department")
     # A request for a named program's annual fee has enough scope to search the
     # latest official fee schedule. The answerer labels the academic year and
     # approval status, so asking the user to choose a category first is needless.
     annual_program_fee=(intent.get("program") is not None
                         and re.search(r"\b(per\s+year|yearly|annual(?:ly)?|each\s+year)\b",value,re.I))
-    if intent["subtopic"]=="generic_fee" and not annual_program_fee:
-        return "Which fee do you mean—tuition, hostel, mess, admission, examination, transport, or a refundable deposit? If you mean tuition, tell me the program and academic year too."
-    department=intent.get("department")
-    if intent.get("topic")=="faculty" and not department and re.search(r"\b(hod|head of department|faculty|staff|professor|teacher)\b",value,re.I):
-        return "Which PCCOE department do you mean? For example, Computer, Mechanical, Civil, or IT."
-    if intent.get("topic")=="placements" and not department and re.search(r"\b(placement|placements|package|recruitment|internship)\b",value,re.I):
-        return "Which department and placement batch/year should I look up?"
     syllabus_level=bool(_SYLLABUS_LEVEL.search(value))
     broad_syllabus=bool(
         intent.get("topic")=="syllabus"
@@ -156,14 +231,8 @@ def clarify_if_underspecified(question: str, contextual_question: str = ""):
             if len(missing)==2:
                 return f"Which {missing[0]} and {missing[1]} should I use for the syllabus?"
             return f"Which {missing[0]} should I use for the syllabus?"
-    if intent.get("topic")=="activities" and not department:
-        return "Which department’s student clubs or chapters do you mean?"
     if re.fullmatch(r"(?:pccoe\s+)?(?:syllabus|curriculum|course structure)\??",value):
         return "Which department or program, year, and academic regulation should I use for the syllabus?"
-    if re.fullmatch(r"(?:pccoe\s+)?(?:placements?|packages?)\??",value):
-        return "Which department and placement batch/year do you mean?"
-    if re.fullmatch(r"(?:pccoe\s+)?(?:faculty|staff)\??",value):
-        return "Which PCCOE department’s faculty or staff list do you need?"
     if re.fullmatch(r"(?:pccoe\s+)?(?:hod|head of department)\??",value):
         return "Which PCCOE department’s HOD are you asking about?"
     if re.fullmatch(r"(?:pccoe\s+)?(?:exam dates?|exam timetable|when are exams)\??",value):
