@@ -22,7 +22,7 @@ from .agent import knowledge_agent, _looks_multilingual, _model_query_plan, _nee
 from .ingest import ingest
 from . import crawler
 from .taxonomy import DEPARTMENT_HOSTS, extract_academic_year, infer_department, resolve_department
-from .query_understanding import analyze_query, detect_fee_subtopic, is_fee_category_breakdown_query, clarify_if_underspecified, scope_clarification_followup, syllabus_course_terms, wants_comprehensive_answer
+from .query_understanding import analyze_query, detect_fee_subtopic, extract_named_person, is_person_profile_query, is_fee_category_breakdown_query, clarify_if_underspecified, scope_clarification_followup, syllabus_course_terms, wants_comprehensive_answer
 from .conversations import conversations
 from .resilience import call_with_retry
 
@@ -430,13 +430,17 @@ def _dynamic_pccoe_rag(question,history=None):
     roots=[item.strip().lower().lstrip(".") for item in settings.allowed_domains.split(",") if item.strip()]
     if not settings.live_web_fallback: return None
     recent=_conversation_context(history,max_messages=24,max_chars=12000)
-    faculty_query=bool(re.search(r"\b(faculty|staff|professors?|teachers?)\b",question,re.I))
+    faculty_query=bool(
+        re.search(r"\b(faculty|staff|professors?|teachers?)\b",question,re.I)
+        or is_person_profile_query(question)
+    )
     prompt=(
         "Search official PCCOE websites and documents for the pages that directly contain evidence needed to answer the user's question. "
         "Do not answer. Return JSON only in this format: {\"sources\":[{\"title\":\"page title\",\"url\":\"exact official URL\"}]}. "
         "Return up to five relevant sources, preferring specific department pages and linked PDFs over generic home pages. "
         +(f"Recent conversation is only for resolving references, never factual evidence:\n{recent}\n" if recent else "")+
-        ("For a faculty/teacher list, discover the department's current Faculty Profile/People page, not awards, FDP, guides, or alumni pages. Prefer the page with individual staff cards and names/designations/emails.\n" if faculty_query else "")+
+        ("For a named person's profile lookup, find the official PCCOE faculty page containing that exact name and designation. Return a separate personal website only if the official profile links one.\n" if is_person_profile_query(question) else
+         ("For a faculty/teacher list, discover the department's current Faculty Profile/People page, not awards, FDP, guides, or alumni pages. Prefer the page with individual staff cards and names/designations/emails.\n" if faculty_query else ""))+
         "Question: "+question
     )
     found=[]
@@ -545,6 +549,17 @@ def _dynamic_pccoe_rag(question,history=None):
         key=crawler.canonical(meta.get("source_key","")) if meta.get("source_key") else url
         if url in wanted or key in wanted: selected.append(hit)
     selected.sort(key=lambda row:(row.get("rank_score",0),row.get("coverage",0)),reverse=True)
+    if is_person_profile_query(question):
+        person_profile=_format_named_faculty_profile_answer(question,selected,refresh=False)
+        if person_profile:
+            answer_text,profile_hits=person_profile
+            references=source_references(profile_hits,max_sources=1)
+            if references:
+                return {"answer":answer_text,"sources":references,
+                        "confidence":0.95,"fallback":False,
+                        "generation":"dynamic-parsed-person-profile",
+                        "last_checked":datetime.now(timezone.utc).isoformat()}
+        return None
     if faculty_query:
         # Read the complete refreshed profile source and parse staff cards
         # deterministically. The LLM is used to discover the right page and to
@@ -2134,6 +2149,130 @@ def _format_faculty_answer(question,evidence):
     message=f"The indexed official sources do not currently provide a complete, parseable {department} teacher roster. I’m not treating awards, faculty-development pages, or individual guide profiles as the full list."
     return message,relevant[:2]
 
+def _format_named_faculty_profile_answer(question,evidence,refresh=True):
+    """Return one named person's facts only from their official faculty card."""
+    requested_name=extract_named_person(question)
+    if not requested_name:
+        return None
+
+    def name_tokens(value):
+        value=re.sub(r"^(?:(?:dr|prof(?:essor)?|mr|mrs|ms)\.?\s*)+","",str(value or ""),flags=re.I)
+        return re.findall(r"[a-z]+",value.casefold())
+
+    requested_tokens=name_tokens(requested_name)
+    candidates=list(evidence)
+    if refresh:
+        candidates.extend(search(f"{requested_name} PCCOE faculty profile personal website",limit=18))
+    seen_urls=set()
+    for candidate in sorted(
+        candidates,
+        key=lambda hit:hit.get("rank_score",hit.get("score",0)),
+        reverse=True,
+    ):
+        metadata=candidate.get("metadata",{})
+        url=str(metadata.get("url") or metadata.get("source_key") or "")
+        identity=(str(metadata.get("title") or "")+" "+url).casefold()
+        host=(urlsplit(url).hostname or "").casefold().removeprefix("www.")
+        if (
+            not url
+            or host!="pccoepune.com" and not host.endswith(".pccoepune.com")
+            or not re.search(r"faculty[- _]?profiles?|faculty[- _]?profile|/faculty(?:/|$)",identity)
+            or not crawler.safe_url(url)
+        ):
+            continue
+        url=crawler.canonical(url)
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+
+        if refresh:
+            try:
+                refreshed_count=crawler.refresh_live_source(
+                    url,timeout=12,query=question,related_limit=0
+                )
+            except Exception as exc:
+                _note_failure("Named faculty profile refresh",exc)
+                continue
+            if refreshed_count<=0:
+                continue
+            if settings.crawl_mode=="on_demand_memory":
+                source_rows=crawler.cached_source_hits(url)
+            else:
+                source_rows=_indexed_source_hits(metadata.get("source_key") or url)
+        else:
+            source_rows=[
+                hit for hit in evidence
+                if _citation_key(hit.get("metadata",{}).get("url",""))[:3]==_citation_key(url)[:3]
+            ]
+        if not source_rows:
+            continue
+
+        def chunk_order(hit):
+            try: return int(hit.get("metadata",{}).get("chunk",0))
+            except (TypeError,ValueError): return 0
+
+        source_rows=sorted(source_rows,key=chunk_order)
+        text="\n".join(hit.get("text","") for hit in source_rows)
+        lines=[" ".join(line.split()).strip(" •|—-") for line in text.splitlines()]
+        person_lines=[]
+        for index,line in enumerate(lines):
+            match=_person_line(line)
+            if not match:
+                continue
+            tokens=name_tokens(match.group(1))
+            if (
+                len(requested_tokens)>=2
+                and tokens
+                and tokens[0]==requested_tokens[0]
+                and tokens[-1]==requested_tokens[-1]
+                and all(token in tokens for token in requested_tokens[1:-1])
+            ):
+                person_lines.append((index,match.group(1).strip()))
+        if not person_lines:
+            continue
+
+        line_number,display_name=person_lines[0]
+        next_person=next(
+            (index for index in range(line_number+1,len(lines)) if _person_line(lines[index])),
+            len(lines),
+        )
+        card="\n".join(lines[line_number:next_person])
+        role=_FACULTY_ROLES.search(card)
+        if not role:
+            continue
+        department=metadata.get("department") or infer_department(url) or "PCCOE"
+        personal_link=re.search(
+            r"(?:Link:\s*)?(?:personal\s+(?:page|website|profile)|website|homepage|portfolio)"
+            r"\s*(?:\|\s*|:\s*)?(https?://[^\s|]+)",
+            card,
+            re.I,
+        )
+        profile_hit={
+            "text":text,
+            "metadata":source_rows[0].get("metadata",metadata),
+            "rank_score":1.0,
+            "score":1.0,
+        }
+        source_url=profile_hit["metadata"].get("url") or url
+        refs=source_references([profile_hit],max_sources=1)
+        if not refs:
+            continue
+        citation=refs[0]["id"]
+        answer=[
+            f"{display_name} is listed as a {role.group(0)} in {department} on PCCOE’s official faculty profile. {citation}"
+        ]
+        if personal_link:
+            link=personal_link.group(1).rstrip(".,);]}")
+            if urlsplit(link).scheme in {"http","https"}:
+                answer.append(f"Personal page: [open the linked website]({link}) {citation}")
+        else:
+            answer.append(
+                f"The profile does not show a separate personal website link. "
+                f"Here is the [official PCCOE faculty profile]({source_url}). {citation}"
+            )
+        return "\n".join(answer),[profile_hit]
+    return None
+
 def _format_clubs_answer(question,evidence):
     """Extract clubs and student associations for any department from indexed PCCOE sources."""
     if not re.search(r"\b(clubs?|chapters?|societies|student organizations?)\b",question,re.I): return None
@@ -3300,9 +3439,11 @@ def answer(question,history=None):
     # wording change specialized answer routing or evidence selection.
     effective_question=contextual_question
     answer_question=question if contextual_question.strip()==question.strip() else question+"\nResolved PCCOE conversation context: "+contextual_question
+    named_person_query=is_person_profile_query(effective_question)
     source_location_query=(
         _is_source_location_query(effective_question)
         and bool(analyze_query(effective_question).get("topic"))
+        and not named_person_query
     )
     syllabus_query=bool(re.search(r"\b(syllabus|curriculum|course structure|course outline|course content|course outcomes?)\b",effective_question,re.I))
     academic_calendar_query=_is_academic_calendar_query(effective_question)
@@ -3377,6 +3518,35 @@ def answer(question,history=None):
     # URL cooldown avoids refetching the same page during rapid follow-ups.
     if hits:
         _refresh_retrieved_sources(effective_question,hits)
+    if named_person_query:
+        person_result=_format_named_faculty_profile_answer(effective_question,hits)
+        if person_result:
+            message,person_hits=person_result
+            references=source_references(person_hits,max_sources=1)
+            if references:
+                return {
+                    "answer":_translate_grounded_answer(question,message),
+                    "sources":references,
+                    "confidence":0.95,
+                    "fallback":False,
+                    "generation":"fresh-person-profile",
+                    "last_checked":datetime.now(timezone.utc).isoformat(),
+                }
+        live=_live_web_answer(answer_question,history)
+        if live:
+            return live
+        message=(
+            f"I couldn’t verify an official PCCOE faculty profile for {extract_named_person(effective_question)}. "
+            "I won’t guess at a personal page link."
+        )
+        return {
+            "answer":_translate_grounded_answer(question,message),
+            "sources":[],
+            "confidence":0.0,
+            "fallback":True,
+            "generation":"person-profile-not-found",
+            "last_checked":datetime.now(timezone.utc).isoformat(),
+        }
     if analyze_query(effective_question).get("topic")=="programs":
         program_result=_format_program_offerings_answer(effective_question,hits)
         if program_result:
@@ -3787,9 +3957,8 @@ def answer(question,history=None):
     # material; direct parsers above handle structured source records.
     weak_match=bool(terms and best_coverage<minimum_coverage and confidence<settings.confidence_threshold)
     if not hits or weak_match:
-        if not hits:
-            live=_live_web_answer(answer_question,history)
-            if live: return live
+        live=_live_web_answer(answer_question,history)
+        if live: return live
         if syllabus_result:
             generated,source_list,generation=_compose_grounded_answer(answer_question,syllabus_result[1],history,syllabus_result[0])
             return {"answer":generated,"sources":source_list,"confidence":round(confidence,3),"fallback":generation!="model","generation":generation,"last_checked":datetime.now(timezone.utc).isoformat()}

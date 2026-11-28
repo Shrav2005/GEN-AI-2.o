@@ -37,6 +37,13 @@ _PROGRAM_OFFERING_ACTION = re.compile(
     r"\b(?:offer(?:s|ed)?|provide(?:s|d)?|run(?:s|ning)?|available|study\s+at)\b",
     re.I,
 )
+_NAMED_PERSON_QUERY = re.compile(
+    r"\bwho\s+i(?:s)?\s+(?:(?:mr|mrs|ms|dr|prof(?:essor)?)\.?\s+)?"
+    r"([A-Za-z][A-Za-z.'’\-]*(?:\s+[A-Za-z][A-Za-z.'’\-]*){1,3}?)"
+    r"(?=\s*(?:[?!.,;:]|$)|\s+(?:and|can|could|please|tell|give|provide|share|"
+    r"personal|persoal|profile|page|website|link)\b)",
+    re.I,
+)
 
 def _is_program_offerings_query(question: str):
     """Distinguish institution-level offerings from subjects in a curriculum."""
@@ -49,6 +56,22 @@ def _is_program_offerings_query(question: str):
         and re.search(r"\b(?:PCCOE|college|institute|university)\b", question, re.I)
         and not re.search(r"\b(?:syllabus|curriculum|subject|unit|semester)\b", question, re.I)
     )
+
+def extract_named_person(question: str):
+    """Extract a named person from a natural 'who is' question."""
+    match=_NAMED_PERSON_QUERY.search(question or "")
+    if not match:
+        return None
+    name=" ".join(match.group(1).split())
+    if name.split()[0].casefold() in {
+        "hod","head","director","dean","principal","professor","teacher","faculty",
+    }:
+        return None
+    return name
+
+def is_person_profile_query(question: str):
+    """Treat questions about a named person as profile lookups."""
+    return extract_named_person(question) is not None
 
 def _is_enumerative_query(question: str):
     """Identify broad list requests expressed as a question, not only 'list all'."""
@@ -142,7 +165,8 @@ def analyze_query(question: str):
         elif re.search(r"\b(syllabus|curriculum|course structure|course content)\b",question,re.I): topic="syllabus"
         elif _is_program_offerings_query(question): topic="programs"
         elif re.search(r"\b(attend(?:ance|ence)|shortfall|detain(?:ed|tion)?|fail(?:ed|ure)?|backlogs?|atkt|reappear|supplementary|re[- ]?exam(?:ination)?|progression|promotion|clear(?:ing)?\s+(?:a\s+)?(?:subject|course))\b",question,re.I): topic="academic_policy"
-        elif re.search(r"\b(hod|head of department|faculty|staff|professor)\b",question,re.I): topic="faculty"
+        elif (re.search(r"\b(hod|head of department|faculty|staff|professor)\b",question,re.I)
+              or is_person_profile_query(question)): topic="faculty"
         elif re.search(r"\b(placement|placements|package|recruit(?:s|er|ers|ing|ment)?|internship)\b",question,re.I): topic="placements"
         elif re.search(r"\b(calendar|timetable|time\s*table|schedule)\b",question,re.I): topic="schedules"
         elif re.search(r"\b(exam|examination|assessment|pattern)\b",question,re.I): topic="exams"

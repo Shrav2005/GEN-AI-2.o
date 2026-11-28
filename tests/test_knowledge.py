@@ -14,13 +14,13 @@ from fastapi import BackgroundTasks
 from pypdf import PdfWriter
 
 from app.store import _chunks, _terms
-from app.main import _admission_process_chunks, _compact_evidence, _compose_grounded_answer, _coverage_metadatas, _filter_grounded_evidence, _format_attendance_answer, _format_category_wise_fee_answer, _format_clubs_answer, _format_faculty_answer, _format_fee_answer, _format_hod_contact_answer, _format_placement_answer, _format_placement_recruiters_answer, _format_program_offerings_answer, _format_syllabus_answer, _indexed_metadatas, _is_academic_calendar_query, _is_exam_pattern_query, _is_exam_timetable_query, _is_source_location_query, _queue_source_refreshes, _refresh_official_academic_calendars, _refresh_official_exam_timetables, _schedule_answer, _source_location_answer, _syllabus_course_rows, _timetable_semester_code, _timetable_url_matches, _translate_grounded_answer, answer, generate, generate_extractively, scraper_stop, scraper_sync, source_references
+from app.main import _admission_process_chunks, _compact_evidence, _compose_grounded_answer, _coverage_metadatas, _filter_grounded_evidence, _format_attendance_answer, _format_category_wise_fee_answer, _format_clubs_answer, _format_faculty_answer, _format_named_faculty_profile_answer, _format_fee_answer, _format_hod_contact_answer, _format_placement_answer, _format_placement_recruiters_answer, _format_program_offerings_answer, _format_syllabus_answer, _indexed_metadatas, _is_academic_calendar_query, _is_exam_pattern_query, _is_exam_timetable_query, _is_source_location_query, _queue_source_refreshes, _refresh_official_academic_calendars, _refresh_official_exam_timetables, _schedule_answer, _source_location_answer, _syllabus_course_rows, _timetable_semester_code, _timetable_url_matches, _translate_grounded_answer, answer, generate, generate_extractively, scraper_stop, scraper_sync, source_references
 from app.ingest import extract
 from app.crawler import _crawlable_url, _public_host, _retryable_urls, _prioritize_unseen_seeds, _retry_unindexed_faculty_rosters, _seed_urls, _xml_payload_text, add_sitemap, extract_html, load_robots, needs_startup_crawl, request_stop
 from app.agent import PCCOEKnowledgeAgent, _looks_multilingual, _model_query_plan, _needs_model_query_plan, _preserve_query_constraints
 from app.config import settings
 from app.taxonomy import classify_category, infer_department, extract_academic_year, resolve_department
-from app.query_understanding import clarify_if_underspecified, detect_fee_subtopic, is_fee_category_breakdown_query, scope_clarification_followup, analyze_query, syllabus_course_terms, wants_comprehensive_answer
+from app.query_understanding import clarify_if_underspecified, detect_fee_subtopic, extract_named_person, is_person_profile_query, is_fee_category_breakdown_query, scope_clarification_followup, analyze_query, syllabus_course_terms, wants_comprehensive_answer
 from app.conversations import ConversationStore
 
 
@@ -2945,6 +2945,53 @@ BCE25PE01 Program Elective 4 - 4 2 4 - 1 10 10 30 50 - 50 150
         self.assertEqual(result["generation"],"structured-faculty-roster")
         self.assertIn("Dr. Ada Test",result["answer"])
         self.assertIn("ada.test@pccoepune.org",result["answer"])
+
+    def test_named_person_retrieval_adds_official_profile_search_queries(self):
+        question="Who is Rahul Pitale? Can you give his personal page link?"
+        queries=[]
+        with patch.object(settings,"llm_provider","mock"), \
+             patch("app.agent._model_query_variants",return_value=()), \
+             patch("app.agent.search",side_effect=lambda query,limit=5:queries.append(query) or []):
+            PCCOEKnowledgeAgent().retrieve(question,limit=5)
+        self.assertIn("Rahul Pitale PCCOE faculty profile",queries)
+        self.assertIn("Rahul Pitale official faculty designation",queries)
+
+    def test_named_person_question_recognizes_typo_and_routes_to_fresh_profile(self):
+        question="who i rahul pitale can you give his persoal page link"
+        self.assertEqual(extract_named_person(question),"rahul pitale")
+        self.assertTrue(is_person_profile_query(question))
+        self.assertEqual(analyze_query(question)["topic"],"faculty")
+
+        url="https://computer.pccoepune.com/faculty-profile"
+        metadata={
+            "title":"Computer Engineering Faculty Profile",
+            "url":url,
+            "source_key":url,
+            "category":"Faculty and official contacts",
+            "department":"Computer Engineering",
+            "type":"HTML",
+            "chunk":0,
+        }
+        retrieved={"text":"Mr. Rahul R. Pitale\nDesignation | Assistant Professor","metadata":metadata,"rank_score":0.8}
+        fresh={"text":"Mr. Rahul R. Pitale\nDesignation | Assistant Professor","metadata":metadata,"rank_score":0.0}
+        with patch.object(settings,"crawl_mode","on_demand_memory"), \
+             patch("app.main.knowledge_agent.retrieve",return_value=[retrieved]), \
+             patch("app.main._refresh_retrieved_sources"), \
+             patch("app.main.search",return_value=[]), \
+             patch("app.main.crawler.safe_url",return_value=True), \
+             patch("app.main.crawler.refresh_live_source",return_value=1) as refresh, \
+             patch("app.main.crawler.cached_source_hits",return_value=[fresh]) as cached, \
+             patch("app.main._indexed_source_hits") as indexed:
+            result=answer(question)
+
+        self.assertEqual(result["generation"],"fresh-person-profile")
+        self.assertIn("Rahul R. Pitale",result["answer"])
+        self.assertIn("Assistant Professor",result["answer"])
+        self.assertIn("does not show a separate personal website link",result["answer"])
+        self.assertIn(url,result["answer"])
+        refresh.assert_called_once()
+        cached.assert_called_once_with(url)
+        indexed.assert_not_called()
 
     def test_fee_formatter_separates_approved_fee_from_proposal(self):
         url="https://www.pccoepune.com/pdf/B.Tech-FRA-Fee-Proposal-2026-27.pdf"

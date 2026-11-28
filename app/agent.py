@@ -9,7 +9,7 @@ import httpx
 from .config import settings
 from .store import collection, search, _terms
 from .taxonomy import DEPARTMENT_HOSTS, resolve_department, infer_department
-from .query_understanding import analyze_query, syllabus_course_terms, wants_comprehensive_answer
+from .query_understanding import analyze_query, extract_named_person, is_person_profile_query, syllabus_course_terms, wants_comprehensive_answer
 from .resilience import call_with_retry
 
 logger=logging.getLogger(__name__)
@@ -503,7 +503,10 @@ class PCCOEKnowledgeAgent:
         queries.extend(model_variants[:2] if multilingual else model_variants)
         role_query=bool(re.search(r"\bHOD\b|head\s+of\s+department|department\s+head",question,re.I))
         requested_department=resolve_department(question)
-        faculty_query=bool(re.search(r"\b(faculty|staff|professors?|teachers?)\b",question,re.I))
+        faculty_query=bool(
+            re.search(r"\b(faculty|staff|professors?|teachers?)\b",question,re.I)
+            or is_person_profile_query(question)
+        )
         if faculty_query and requested_department:
             # A faculty roster is a page-level lookup: add a compact profile
             # title query so a nearby alumni/FDP/M.Tech guide result cannot
@@ -513,6 +516,13 @@ class PCCOEKnowledgeAgent:
                 f"{department} Faculty Profiles PCCOE",
                 f"{department} faculty profile teachers staff roster names designations email",
             ))
+        elif is_person_profile_query(question):
+            person_name=extract_named_person(question)
+            if person_name:
+                queries.extend((
+                    f"{person_name} PCCOE faculty profile",
+                    f"{person_name} official faculty designation",
+                ))
         if role_query and requested_department:
             _,department=requested_department
             short=next((alias for alias,label in sorted(DEPARTMENT_HOSTS.items(),key=lambda item:len(item[0]))
@@ -771,7 +781,11 @@ class PCCOEKnowledgeAgent:
         if not hits:
             return hits
         role_query=bool(re.search(r"\bhod\b|head\s+of\s+department|department\s+head",question,re.I))
-        faculty_query=bool(re.search(r"\b(faculty|staff|professors?|teachers?)\b",question,re.I)) or role_query
+        faculty_query=bool(
+            re.search(r"\b(faculty|staff|professors?|teachers?)\b",question,re.I)
+            or role_query
+            or is_person_profile_query(question)
+        )
         attendance_query=bool(
             analyze_query(question).get("topic")=="academic_policy"
             and re.search(r"\battend(?:ance|ence)\b",question,re.I)
