@@ -41,6 +41,9 @@ _dynamic_lookup_lock=threading.Lock()
 _dynamic_lookup_cache={}
 @app.on_event("startup")
 async def start_scheduler():
+    if settings.crawl_mode == "on_demand_memory":
+        logger.info("PCCOE pages will be fetched on demand and cached in memory")
+        return
     # A fresh or interrupted installation should begin indexing on launch,
     # without requiring a user to trigger it from the interface.
     # A "running" marker persisted by a prior API process is not evidence that
@@ -3386,6 +3389,8 @@ def scraper_status():
     return {**status,"running":crawler.running,"resumable":crawler.has_pending_checkpoint()}
 @app.post("/api/scraper/sync")
 async def scraper_sync(background:BackgroundTasks):
+    if settings.crawl_mode == "on_demand_memory":
+        return crawler.status_snapshot()
     if crawler.running: return {"status":"already_running"}
     background.add_task(crawler.crawl); return {"status":"started"}
 @app.post("/api/scraper/stop")

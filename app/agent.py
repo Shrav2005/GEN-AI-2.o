@@ -549,6 +549,17 @@ class PCCOEKnowledgeAgent:
                         hint_queries_by_id.setdefault(key,[]).append(query)
                 if key not in by_id:
                     by_id[key]=hit
+        live_cache_keys=set()
+        try:
+            from .crawler import search_live_cache
+            for hit in search_live_cache(question,limit=limit*2):
+                meta=hit["metadata"]
+                key=(meta.get("source_id"),meta.get("chunk"),meta.get("url"))
+                live_cache_keys.add(key)
+                by_id[key]=hit
+                primary_scores[key]=max(primary_scores.get(key,0),hit["rank_score"])
+        except ImportError:
+            logger.exception("Could not load the temporary PCCOE source cache")
         best_primary_score=max(primary_scores.values(),default=0)
         for key,hit in by_id.items():
             primary_score=primary_scores.get(key,0)
@@ -611,6 +622,8 @@ class PCCOEKnowledgeAgent:
                 for hit in search(variant,limit=limit):
                     meta=hit["metadata"]
                     key=(meta.get("source_id"),meta.get("chunk"),meta.get("url"))
+                    if key in live_cache_keys:
+                        continue
                     hint_queries_by_id.setdefault(key,[]).append(variant)
                     model_variant_scores[key]=max(
                         model_variant_scores.get(key,0),
@@ -921,14 +934,24 @@ class PCCOEKnowledgeAgent:
                 break
         expanded={}
         eligible_sources={identity for identity,_,_,_ in ranked_sources}
+        try:
+            from .crawler import cached_source_hits
+        except ImportError:
+            logger.exception("Could not load the temporary PCCOE source cache")
+            cached_source_hits=None
         for (_, _),base_hit,source_key,source_department in ranked_sources:
             meta0=base_hit["metadata"]
             hit_hints=base_hit.get("_search_hints",())
-            try:
-                stored=collection.get(where={"source_key":source_key},include=["documents","metadatas"])
-            except Exception:
-                continue
-            for doc,meta in zip(stored.get("documents",[]) or [],stored.get("metadatas",[]) or []):
+            live_rows=cached_source_hits(source_key) if cached_source_hits else []
+            if live_rows:
+                source_rows=[(row["text"],row["metadata"]) for row in live_rows]
+            else:
+                try:
+                    stored=collection.get(where={"source_key":source_key},include=["documents","metadatas"])
+                except Exception:
+                    continue
+                source_rows=zip(stored.get("documents",[]) or [],stored.get("metadatas",[]) or [])
+            for doc,meta in source_rows:
                 if not matches_constraints(doc,meta) or not has_topic_evidence(doc,meta,hit_hints):
                     continue
                 body_terms=_terms(doc)
@@ -971,7 +994,10 @@ class PCCOEKnowledgeAgent:
             if not matches_constraints(hit.get("text",""),meta) or not has_topic_evidence(hit.get("text",""),meta,hit.get("_search_hints",())):
                 continue
             key=(hit["metadata"].get("source_id"),hit["metadata"].get("chunk"),hit["metadata"].get("url"))
-            expanded.setdefault(key,hit)
+            if hit.get("volatile"):
+                expanded[key]=hit
+            else:
+                expanded.setdefault(key,hit)
         ranked=sorted(expanded.values(),key=lambda row:row.get("rank_score",0),reverse=True)
         if (analyze_query(question).get("topic")=="academic_policy"
                 and re.search(r"\b(?:fail(?:ed|ing|ure)?|backlogs?|ATKT)\b",question,re.I)):

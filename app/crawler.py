@@ -7,7 +7,7 @@ import re
 import socket
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,7 +19,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .config import settings
-from .store import add_document, collection, remove_document, _terms
+from .store import add_document, collection, remove_document, _chunks, _terms
 from .taxonomy import classify_category, infer_department, extract_academic_year
 from .document_parsing import format_table_rows
 
@@ -36,6 +36,11 @@ last_sync = {"status": "never", "processed": 0, "failed": 0, "started_at": None,
 _crawl_continuation_task = None
 _dns_cache = {}
 _dns_cache_lock = threading.Lock()
+_live_source_cache = OrderedDict()
+_live_source_cache_lock = threading.Lock()
+_LIVE_CACHE_TTL_SECONDS = 300
+_LIVE_CACHE_MAX_SOURCES = 64
+_LIVE_CACHE_MAX_CHUNKS = 8192
 _STATIC_ASSET_EXTENSIONS = {
     ".avif", ".bmp", ".css", ".eot", ".gif", ".ico", ".jpeg", ".jpg",
     ".js", ".map", ".mp3", ".mp4", ".ogg", ".otf", ".png", ".svg",
@@ -60,7 +65,9 @@ _PCCOE_PUNE_HOSTS = frozenset({
 })
 
 def _write_json(path: Path, value: dict):
-    """Atomically persist crawler state so restarts do not erase progress."""
+    """Persist legacy crawler state; memory-only mode never writes checkpoints."""
+    if settings.crawl_mode == "on_demand_memory":
+        return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         temp = path.with_suffix(path.suffix + ".tmp")
@@ -71,13 +78,17 @@ def _write_json(path: Path, value: dict):
         pass
 
 def _read_json(path: Path):
+    if settings.crawl_mode == "on_demand_memory":
+        return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return None
 
 _saved_status = _read_json(_status_path)
-if isinstance(_saved_status, dict):
+if settings.crawl_mode == "on_demand_memory":
+    last_sync = {"status": "on_demand", "mode": settings.crawl_mode, "processed": 0, "failed": 0}
+elif isinstance(_saved_status, dict):
     last_sync = _saved_status
     try:
         stale_running_status = time.time() - _status_path.stat().st_mtime > 600
@@ -88,6 +99,8 @@ if isinstance(_saved_status, dict):
         _write_json(_status_path, last_sync)
 
 def has_pending_checkpoint():
+    if settings.crawl_mode == "on_demand_memory":
+        return False
     checkpoint = _read_json(_checkpoint_path)
     if isinstance(checkpoint, dict) and checkpoint.get("queue") and checkpoint.get("status") in {"running","interrupted","partial","stopped"}:
         return True
@@ -95,8 +108,8 @@ def has_pending_checkpoint():
     return bool(_retryable_urls(report.get("errors", []))) and report.get("status") in {"partial", "interrupted", "stopped"}
 
 def needs_startup_crawl(now=None):
-    """Resume unfinished work or refresh a completed index when it becomes stale."""
-    if running:
+    """Resume legacy crawl work or refresh a stale index when persistent mode is enabled."""
+    if settings.crawl_mode == "on_demand_memory" or running:
         return False
     if has_pending_checkpoint():
         return True
@@ -118,8 +131,10 @@ def needs_startup_crawl(now=None):
     return current-finished>=timedelta(hours=interval_hours)
 
 def request_stop():
-    """Ask the active crawl to stop after its current request and checkpoint."""
+    """Ask an active persistent crawl to stop after its current request."""
     global _stop_requested
+    if settings.crawl_mode == "on_demand_memory":
+        return {"status": "on_demand", "running": False}
     if not running:
         return {"status":"not_running","running":False}
     _stop_requested=True
@@ -132,6 +147,8 @@ def recover_interrupted_worker():
     status from a previous process must not suppress startup resume indefinitely.
     """
     global last_sync
+    if settings.crawl_mode == "on_demand_memory":
+        return False
     saved = _read_json(_status_path)
     if not isinstance(saved, dict) or saved.get("status") != "running" or running:
         return False
@@ -196,7 +213,21 @@ def _error_summary(exc):
     return (f"{type(exc).__name__}: {message}" if message else type(exc).__name__)[:240]
 
 def status_snapshot():
-    """Return the latest status, including progress written by a worker process."""
+    """Return legacy crawl progress or current in-memory cache status."""
+    if settings.crawl_mode == "on_demand_memory":
+        with _live_source_cache_lock:
+            now = time.monotonic()
+            expired = [key for key, (expires_at, _) in _live_source_cache.items() if expires_at <= now]
+            for key in expired:
+                _live_source_cache.pop(key, None)
+            return {
+                "status": "on_demand",
+                "mode": settings.crawl_mode,
+                "running": False,
+                "resumable": False,
+                "cached_sources": len(_live_source_cache),
+                "cached_chunks": sum(len(rows) for _, rows in _live_source_cache.values()),
+            }
     saved = _read_json(_status_path)
     if not isinstance(saved, dict): return dict(last_sync)
     try:
@@ -208,6 +239,110 @@ def status_snapshot():
         _write_json(_status_path, saved)
         last_sync.update(saved)
     return saved
+
+def _cache_live_documents(documents, query=None):
+    """Keep parsed live source chunks in a bounded, process-local cache."""
+    grouped = {}
+    query_terms = _terms(query or "")
+    for text, metadata in documents:
+        normalized = "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
+        if not normalized:
+            continue
+        url = metadata.get("url") or metadata.get("source_key")
+        if not url:
+            continue
+        source_url = canonical(url)
+        source_key = metadata.get("source_key") or source_url
+        source_id = metadata.get("source_id") or source_key
+        chunks = _chunks(normalized)
+        rows = grouped.setdefault(source_url, [])
+        for index, chunk in enumerate(chunks):
+            chunk_metadata = {
+                **metadata,
+                "url": source_url,
+                "source_key": source_key,
+                "source_id": source_id,
+                "chunk": index,
+                "chunk_count": len(chunks),
+            }
+            relevance = len(query_terms & _terms(chunk)) / len(query_terms) if query_terms else 0.0
+            rows.append((relevance, index, {"text": chunk, "metadata": chunk_metadata, "score": 0.0, "rank_score": 0.0, "volatile": True}))
+    now = time.monotonic()
+    stored_count = 0
+    with _live_source_cache_lock:
+        for source_url, rows in grouped.items():
+            if len(rows) > _LIVE_CACHE_MAX_CHUNKS:
+                rows = sorted(rows, key=lambda row: row[0], reverse=True)[:_LIVE_CACHE_MAX_CHUNKS]
+            rows = [row for _, _, row in sorted(rows, key=lambda row: (row[2]["metadata"].get("page", 0), row[1]))]
+            _live_source_cache.pop(source_url, None)
+            cached_chunks = sum(len(entry[1]) for entry in _live_source_cache.values())
+            while _live_source_cache and (
+                len(_live_source_cache) >= _LIVE_CACHE_MAX_SOURCES
+                or cached_chunks + len(rows) > _LIVE_CACHE_MAX_CHUNKS
+            ):
+                _, (_, evicted_rows) = _live_source_cache.popitem(last=False)
+                cached_chunks -= len(evicted_rows)
+            _live_source_cache[source_url] = (now + _LIVE_CACHE_TTL_SECONDS, rows)
+            _live_source_cache.move_to_end(source_url)
+            stored_count += len(rows)
+        for source_url in list(_live_source_cache):
+            if _live_source_cache[source_url][0] <= now:
+                _live_source_cache.pop(source_url, None)
+    return stored_count
+
+def cached_source_hits(url):
+    """Return fresh chunks for one URL, or an empty list after expiry."""
+    try:
+        source_url = canonical(url)
+    except (TypeError, ValueError):
+        return []
+    with _live_source_cache_lock:
+        entry = _live_source_cache.get(source_url)
+        if not entry:
+            return []
+        expires_at, rows = entry
+        if expires_at <= time.monotonic():
+            _live_source_cache.pop(source_url, None)
+            return []
+        _live_source_cache.move_to_end(source_url)
+        return [{**row, "metadata": dict(row["metadata"])} for row in rows]
+
+def search_live_cache(query, limit=18):
+    """Rank temporary live chunks by lexical overlap with the user's query."""
+    terms = _terms(query)
+    if not terms:
+        return []
+    now = time.monotonic()
+    matches = []
+    with _live_source_cache_lock:
+        for source_url, (expires_at, rows) in list(_live_source_cache.items()):
+            if expires_at <= now:
+                _live_source_cache.pop(source_url, None)
+                continue
+            for row in rows:
+                metadata = row["metadata"]
+                searchable = " ".join((
+                    row["text"],
+                    str(metadata.get("title", "")),
+                    str(metadata.get("category", "")),
+                    str(metadata.get("department", "")),
+                ))
+                overlap = len(terms & _terms(searchable)) / len(terms)
+                if overlap < 0.15:
+                    continue
+                score = min(0.98, 0.45 + overlap * 0.5)
+                matches.append({
+                    **row,
+                    "metadata": dict(metadata),
+                    "score": score,
+                    "coverage": overlap,
+                    "line_coverage": max(
+                        (len(terms & _terms(line)) / len(terms) for line in row["text"].splitlines() if line.strip()),
+                        default=overlap,
+                    ),
+                    "rank_score": score,
+                })
+    return sorted(matches, key=lambda row: row["rank_score"], reverse=True)[:limit]
 
 @contextmanager
 def prioritize_queries():
@@ -481,18 +616,24 @@ def _xml_payload_text(raw, max_records=1200):
     walk(root)
     return "\n".join(output)
 
-def _index_xml_source(url, body, extraction):
+def _index_xml_source(url, body, extraction, query=None):
     text=_xml_payload_text(body)
     if not text: return 0
     checked=datetime.now(timezone.utc).isoformat()
     title=urlsplit(url).path.rsplit("/",1)[-1] or "PCCOE structured XML data"
-    return add_document(text,{
+    metadata={
         "title":title,"url":url,"source_key":url,"source_id":url,
         "category":classify_category(url,title,text),"department":infer_department(url,title),
         "academic_year":extract_academic_year(url+" "+title+" "+text),
         "type":"XML","extraction":extraction,"last_checked_at":checked,
         "last_successful_sync_at":checked,
-    })
+    }
+    return _store_live_text(text, metadata, query=query)
+
+def _store_live_text(text, metadata, query=None):
+    if settings.crawl_mode == "on_demand_memory":
+        return _cache_live_documents([(text, metadata)], query=query)
+    return add_document(text, metadata)
 
 def _json_data_text(soup, max_records=1200):
     """Turn JSON-LD and common client-app state blobs into readable records."""
@@ -566,27 +707,47 @@ def refresh_live_source(url: str, timeout: float = 12, query: str | None = None,
             response=client.get(url)
             if response.is_redirect:
                 target=canonical(urljoin(url,response.headers.get("location","")))
-                if not safe_url(target) or not robots.can_fetch(AGENT,target): return 0
+                if not safe_url(target): return 0
+                target_origin=f"{urlsplit(target).scheme}://{urlsplit(target).netloc}"
+                target_robots=robots
+                if target_origin!=origin:
+                    target_robots=RobotFileParser()
+                    target_robots.set_url(target_origin+"/robots.txt")
+                    target_policy=client.get(target_origin+"/robots.txt")
+                    if target_policy.status_code==404:
+                        target_robots.parse(["User-agent: *","Allow: /"])
+                    elif target_policy.status_code==200:
+                        target_robots.parse(target_policy.text.splitlines())
+                    else:
+                        return 0
+                if not target_robots.can_fetch(AGENT,target): return 0
                 url=target; response=client.get(url)
+                if response.is_redirect: return 0
             response.raise_for_status()
             content_type=response.headers.get("content-type","").lower()
             extension=Path(urlsplit(url).path).suffix.lower()
             if "pdf" in content_type or extension==".pdf" or response.content.startswith(b"%PDF"):
-                from .ingest import ingest
                 filename=urlsplit(url).path.rsplit("/",1)[-1] or "PCCOE document.pdf"
+                if settings.crawl_mode == "on_demand_memory":
+                    from .ingest import extract
+                    return _cache_live_documents(extract(filename,response.content,url),query=query)
+                from .ingest import ingest
                 return ingest(filename,response.content,url)
             if extension in {".docx",".pptx",".xlsx",".csv"} or "text/csv" in content_type:
-                from .ingest import ingest
                 filename=urlsplit(url).path.rsplit("/",1)[-1] or f"PCCOE document{extension}"
+                if settings.crawl_mode == "on_demand_memory":
+                    from .ingest import extract
+                    return _cache_live_documents(extract(filename,response.content,url),query=query)
+                from .ingest import ingest
                 return ingest(filename,response.content,url)
             if extension==".json" or "application/json" in content_type:
                 text=_json_payload_text(response.text)
                 if not text: return 0
                 checked=datetime.now(timezone.utc).isoformat()
                 title=urlsplit(url).path.rsplit("/",1)[-1] or "PCCOE structured data"
-                return add_document(text,{"title":title,"url":url,"source_key":url,"source_id":url,"category":classify_category(url,title,text),"department":infer_department(url,title),"academic_year":extract_academic_year(url+" "+title+" "+text),"type":"JSON","extraction":"live-json","last_checked_at":checked,"last_successful_sync_at":checked})
+                return _store_live_text(text,{"title":title,"url":url,"source_key":url,"source_id":url,"category":classify_category(url,title,text),"department":infer_department(url,title),"academic_year":extract_academic_year(url+" "+title+" "+text),"type":"JSON","extraction":"live-json","last_checked_at":checked,"last_successful_sync_at":checked},query=query)
             if extension==".xml" or "xml" in content_type:
-                return _index_xml_source(url,response.content,"live-xml")
+                return _index_xml_source(url,response.content,"live-xml",query=query)
             if "html" not in content_type and "xhtml" not in content_type: return 0
             soup=BeautifulSoup(response.content,"html.parser")
             title=soup.title.get_text(" ",strip=True) if soup.title else url
@@ -628,12 +789,12 @@ def refresh_live_source(url: str, timeout: float = 12, query: str | None = None,
             if page_description: text="Page description: "+page_description+"\n"+text
             if not text.strip(): return 0
             checked=datetime.now(timezone.utc).isoformat()
-            added=add_document(text,{"title":title,"url":url,"source_key":url,"source_id":url,"category":classify_category(url,title,text),"department":infer_department(url,title),"academic_year":extract_academic_year(url+" "+title+" "+text),"type":"HTML","extraction":"live-http+javascript" if dynamic_parts else "live-http","last_checked_at":checked,"last_successful_sync_at":checked})
+            added=_store_live_text(text,{"title":title,"url":url,"source_key":url,"source_id":url,"category":classify_category(url,title,text),"department":infer_department(url,title),"academic_year":extract_academic_year(url+" "+title+" "+text),"type":"HTML","extraction":"live-http+javascript" if dynamic_parts else "live-http","last_checked_at":checked,"last_successful_sync_at":checked},query=query)
             # A results page often links to the syllabus/report/form that has
             # the answer. Follow only a small number of links whose anchor or
             # path overlaps this query; keep the same robots/domain checks.
             for _,target in related_links:
-                try: added+=refresh_live_source(target,timeout=timeout)
+                try: added+=refresh_live_source(target,timeout=timeout,query=query)
                 except Exception: continue
             return added
     except Exception:
@@ -890,6 +1051,8 @@ async def add_sitemap(url: str, client: httpx.AsyncClient, queue: deque, visited
 
 async def crawl():
     global running, last_sync, _crawl_continuation_task, _stop_requested
+    if settings.crawl_mode == "on_demand_memory":
+        return status_snapshot()
     if running:
         return {"status": "already_running"}
     running = True

@@ -30,13 +30,156 @@ class KnowledgePipelineTests(unittest.TestCase):
             patch.object(settings,"llm_provider","mock"),
             patch.object(settings,"gemini_api_key",""),
             patch.object(settings,"groq_api_key",""),
+            patch.object(settings,"crawl_mode","persistent"),
         ]
         for provider_patch in self.provider_patches:
             provider_patch.start()
+        import app.crawler as crawler_module
+        crawler_module._live_source_cache.clear()
 
     def tearDown(self):
         for provider_patch in reversed(self.provider_patches):
             provider_patch.stop()
+        import app.crawler as crawler_module
+        crawler_module._live_source_cache.clear()
+
+    def test_on_demand_live_refresh_caches_page_without_persisting_it(self):
+        import app.crawler as crawler_module
+
+        class Response:
+            status_code=200
+            is_redirect=False
+            headers={"content-type":"text/html"}
+            content=b"<html><title>Admission process</title><body><main><h1>Admission process</h1><p>Applications open for BTech admission.</p></main></body></html>"
+            text=""
+            def raise_for_status(self): return None
+
+        class Client:
+            def __enter__(self): return self
+            def __exit__(self,*args): return None
+            def get(self,url):
+                if url.endswith("/robots.txt"):
+                    return Mock(status_code=404)
+                return Response()
+
+        url="https://www.pccoepune.com/admission-process"
+        with patch.object(settings,"crawl_mode","on_demand_memory"), \
+             patch("app.crawler.safe_url",return_value=True), \
+             patch("app.crawler.httpx.Client",return_value=Client()), \
+             patch("app.crawler.add_document") as persist:
+            chunks=crawler_module.refresh_live_source(url)
+
+        hits=crawler_module.cached_source_hits(url)
+        self.assertGreater(chunks,0)
+        self.assertTrue(any("Applications open" in hit["text"] for hit in hits))
+        persist.assert_not_called()
+
+    def test_on_demand_redirect_respects_destination_robots_rules(self):
+        import app.crawler as crawler_module
+
+        class Response:
+            def __init__(self,status,headers=None,text="",content=b""):
+                self.status_code=status
+                self.headers=headers or {}
+                self.text=text
+                self.content=content
+                self.is_redirect=status in {301,302,303,307,308}
+            def raise_for_status(self): return None
+
+        class Client:
+            def __init__(self): self.urls=[]
+            def __enter__(self): return self
+            def __exit__(self,*args): return None
+            def get(self,url):
+                self.urls.append(url)
+                if url=="https://www.pccoepune.com/robots.txt":
+                    return Response(404)
+                if url=="https://computer.pccoepune.com/robots.txt":
+                    return Response(200,text="User-agent: *\nDisallow: /private/")
+                if url=="https://www.pccoepune.com/start":
+                    return Response(302,headers={"location":"https://computer.pccoepune.com/private/target"})
+                raise AssertionError(f"Unexpected URL: {url}")
+
+        client=Client()
+        with patch.object(settings,"crawl_mode","on_demand_memory"), \
+             patch("app.crawler.safe_url",return_value=True), \
+             patch("app.crawler.httpx.Client",return_value=client):
+            result=crawler_module.refresh_live_source("https://www.pccoepune.com/start")
+        self.assertEqual(result,0)
+        self.assertNotIn("https://computer.pccoepune.com/private/target",client.urls)
+
+    def test_on_demand_mode_skips_disk_checkpoints_and_full_crawls(self):
+        import app.crawler as crawler_module
+        with patch.object(settings,"crawl_mode","on_demand_memory"), \
+             patch("app.crawler._read_json") as read_json, \
+             patch("app.crawler._write_json") as write_json:
+            self.assertFalse(crawler_module.needs_startup_crawl())
+            result=asyncio.run(crawler_module.crawl())
+        self.assertEqual(result["status"],"on_demand")
+        read_json.assert_not_called()
+        write_json.assert_not_called()
+
+    def test_on_demand_startup_and_manual_sync_do_not_schedule_a_crawl(self):
+        import app.main as main_module
+        background=BackgroundTasks()
+        with patch.object(settings,"crawl_mode","on_demand_memory"), \
+             patch("app.main.scheduler") as scheduler, \
+             patch("app.main.crawler.recover_interrupted_worker") as recover, \
+             patch("app.main.crawler.needs_startup_crawl") as needs_crawl:
+            asyncio.run(main_module.start_scheduler())
+            result=asyncio.run(scraper_sync(background))
+        recover.assert_not_called()
+        needs_crawl.assert_not_called()
+        scheduler.add_job.assert_not_called()
+        scheduler.start.assert_not_called()
+        self.assertEqual(result["status"],"on_demand")
+        self.assertEqual(background.tasks,[])
+
+    def test_live_cache_expires_in_memory(self):
+        import app.crawler as crawler_module
+        url="https://www.pccoepune.com/admission-process"
+        with patch("app.crawler.time.monotonic",return_value=100):
+            crawler_module._cache_live_documents([("BTech admission process",{"url":url,"title":"Admission"})])
+        with patch("app.crawler.time.monotonic",return_value=401):
+            self.assertEqual(crawler_module.cached_source_hits(url),[])
+
+    def test_live_cache_evicts_old_sources_at_its_chunk_limit(self):
+        import app.crawler as crawler_module
+        with patch("app.crawler._LIVE_CACHE_MAX_CHUNKS",1):
+            crawler_module._cache_live_documents([("first PCCOE page",{"url":"https://www.pccoepune.com/first"})])
+            crawler_module._cache_live_documents([("second PCCOE page",{"url":"https://www.pccoepune.com/second"})])
+        self.assertEqual(len(crawler_module._live_source_cache),1)
+        self.assertEqual(sum(len(rows) for _,rows in crawler_module._live_source_cache.values()),1)
+
+    def test_agent_retrieves_relevant_temporary_live_chunks(self):
+        import app.crawler as crawler_module
+        url="https://www.pccoepune.com/admission-process"
+        question="What is the BTech admission process?"
+        crawler_module._cache_live_documents([(
+            "Current BTech admission process: applications require eligibility documents.",
+            {"url":url,"source_key":url,"source_id":url,"title":"BTech admission process","category":"Admissions","type":"HTML"},
+        )])
+        agent=PCCOEKnowledgeAgent()
+        with patch("app.agent.search",return_value=[]), \
+             patch.object(agent,"_expand_relevant_sources",side_effect=lambda question,hits:hits):
+            hits=agent.retrieve(question,use_planner=False)
+        self.assertTrue(any(hit.get("volatile") and "eligibility" in hit["text"] for hit in hits))
+
+    def test_live_cache_expansion_prefers_fresh_chunks_over_persistent_copy(self):
+        import app.crawler as crawler_module
+        url="https://www.pccoepune.com/admission-process"
+        metadata={"url":url,"source_key":url,"source_id":url,"title":"BTech admission process","category":"Admissions","type":"HTML"}
+        crawler_module._cache_live_documents([("Current BTech admission process and eligibility documents.",metadata)])
+        hits=crawler_module.search_live_cache("What is the BTech admission process?")
+        agent=PCCOEKnowledgeAgent()
+        with patch("app.agent.collection.get",return_value={
+            "documents":["Stale BTech admission process information."],
+            "metadatas":[metadata],
+        }) as stored:
+            expanded=agent._expand_relevant_sources("What is the BTech admission process?",hits)
+        self.assertTrue(any("Current BTech" in hit["text"] for hit in expanded))
+        self.assertFalse(any("Stale BTech" in hit["text"] for hit in expanded))
+        stored.assert_not_called()
 
     def test_completed_index_refreshes_on_startup_only_after_configured_interval(self):
         from datetime import datetime,timedelta,timezone
@@ -2680,6 +2823,7 @@ class RegressionFixTests(unittest.TestCase):
             patch.object(settings,"llm_provider","mock"),
             patch.object(settings,"gemini_api_key",""),
             patch.object(settings,"groq_api_key",""),
+            patch.object(settings,"crawl_mode","persistent"),
         ]
         for provider_patch in self.provider_patches:
             provider_patch.start()
@@ -2825,6 +2969,7 @@ class FixPassTwoTests(unittest.TestCase):
             patch.object(settings,"llm_provider","mock"),
             patch.object(settings,"gemini_api_key",""),
             patch.object(settings,"groq_api_key",""),
+            patch.object(settings,"crawl_mode","persistent"),
         ]
         for provider_patch in self.provider_patches:
             provider_patch.start()

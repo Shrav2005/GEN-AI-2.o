@@ -1,7 +1,11 @@
-import {useEffect,useRef,useState,type ReactElement} from 'react'; import {ArrowUp, BookOpen, CalendarDays, FileUp, GraduationCap, Menu, Plus, ShieldCheck, Sparkles, X} from 'lucide-react';
-type Source={id?:string;title:string;url:string;page?:number;category?:string;type?:string}; type Message={role:'user'|'assistant';text:string;sources?:Source[];fallback?:boolean;generation?:string};
-type CrawlStatus={status:string;running:boolean;resumable?:boolean;processed?:number;queued?:number;failed?:number};
+import {useEffect,useRef,useState,type ReactElement} from 'react';
+import {ArrowUp, BookOpen, CalendarDays, FileUp, GraduationCap, Menu, Plus, ShieldCheck, Sparkles} from 'lucide-react';
+
+type Source={id?:string;title:string;url:string;page?:number;category?:string;type?:string};
+type Message={role:'user'|'assistant';text:string;sources?:Source[];fallback?:boolean;generation?:string};
+type CrawlStatus={status:string;cached_sources?:number};
 const ideas=[['Admission process','Eligibility criteria, entrance exams & required documents',GraduationCap],['Find my syllabus','Course structure, modules, exams & resources',BookOpen],['Exam timetable','Dates, schedules, notices & exam guidelines',CalendarDays],['Fee structure','Annual tuition fees, category-wise details',ShieldCheck]] as const;
+
 function renderInline(text:string){
   const tokens=text.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g).filter(Boolean);
   return tokens.map((token,index)=>{
@@ -13,6 +17,7 @@ function renderInline(text:string){
     return token;
   });
 }
+
 function renderAnswer(text:string){
   const blocks:ReactElement[]=[];let listItems:ReactElement[]=[];let listType:'ul'|'ol'|null=null;
   const flushList=()=>{if(!listType||!listItems.length)return;const List=listType;blocks.push(<List className="answer-list" key={`list-${blocks.length}`}>{listItems}</List>);listItems=[];listType=null};
@@ -28,15 +33,130 @@ function renderAnswer(text:string){
   });
   flushList();return blocks;
 }
-export default function App(){const [messages,setMessages]=useState<Message[]>([]),[input,setInput]=useState(''),[busy,setBusy]=useState(false),[menu,setMenu]=useState(false),[session,setSession]=useState('browser-session'),[chunks,setChunks]=useState<number|null>(null),[provider,setProvider]=useState('unknown'),[syncing,setSyncing]=useState(false),[crawlStatus,setCrawlStatus]=useState<CrawlStatus|null>(null);const picker=useRef<HTMLInputElement>(null);
-async function refreshHealth(){try{const r=await fetch('/health');const d=await r.json();setChunks(Number(d.chunks)||0);setProvider(String(d.provider||'unknown'))}catch{setChunks(null);setProvider('unknown')}}
-async function refreshCrawlStatus(){try{const r=await fetch('/api/scraper/status');if(r.ok)setCrawlStatus(await r.json())}catch{}}
-async function newChat(){try{const r=await fetch('/api/chat/new',{method:'POST'});const d=await r.json();setSession(d.session_id);localStorage.setItem('pccoe-chat-session',d.session_id)}catch{const id=crypto.randomUUID();setSession(id);localStorage.setItem('pccoe-chat-session',id)}setMessages([]);setMenu(false)}
-useEffect(()=>{let active=true;void refreshHealth();(async()=>{const saved=localStorage.getItem('pccoe-chat-session');if(saved){try{const r=await fetch(`/api/chat/${encodeURIComponent(saved)}`);if(r.ok){const d=await r.json();if(active){setSession(saved);setMessages((d.messages||[]).map((m:Message)=>({...m,sources:m.sources||[]})));return}}}catch{}}if(active)await newChat()})();return()=>{active=false}},[]);
-useEffect(()=>{void refreshCrawlStatus();const timer=window.setInterval(()=>void refreshCrawlStatus(),5000);return()=>window.clearInterval(timer)},[]);
-async function send(text=input){if(!text.trim()||busy)return;setMessages(m=>[...m,{role:'user',text}]);setInput('');setBusy(true);try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,session_id:session})});const data=await r.json();if(!r.ok)throw new Error(data.detail||'The assistant could not process that question.');setMessages(m=>[...m,{role:'assistant',text:data.answer||'I could not verify that from the available college sources. Try a more specific question.',sources:data.sources||[],fallback:Boolean(data.fallback),generation:data.generation}]);}catch(e){setMessages(m=>[...m,{role:'assistant',text:e instanceof Error?e.message:'I can’t reach the assistant service right now. Please try again shortly.',sources:[],fallback:true}]);}finally{setBusy(false)}}
-async function uploadFile(file?:File){if(!file)return;setBusy(true);try{const form=new FormData();form.append('file',file);const r=await fetch('/ingest',{method:'POST',body:form});const d=await r.json();if(!r.ok)throw new Error(d.detail||'Upload failed');setMessages(m=>[...m,{role:'assistant',text:`Added ${file.name} to the source library (${d.chunks_added} searchable chunks). Ask a question about it and the answer will link back to your document.`,sources:[],fallback:false}]);await refreshHealth()}catch(e){setMessages(m=>[...m,{role:'assistant',text:e instanceof Error?e.message:'Upload failed.',fallback:true}])}finally{setBusy(false);if(picker.current)picker.current.value=''}}
-async function syncSources(){const stopping=Boolean(crawlStatus?.running);setSyncing(true);try{const endpoint=stopping?'/api/scraper/stop':'/api/scraper/sync';const r=await fetch(endpoint,{method:'POST'});const d=await r.json();if(!r.ok)throw new Error(d.detail||'Crawler action could not be completed');await refreshCrawlStatus();setMessages(m=>[...m,{role:'assistant',text:stopping?(d.status==='stopping'?'Stop requested. The crawler will finish its current page, save its checkpoint, and stop; it can resume later.':'No crawl is currently running.'):(d.status==='already_running'?'A PCCOE crawl is already running.':'PCCOE crawl started or resumed from its saved checkpoint. It will continue across batches until the queue is processed or you stop it.'),sources:[],fallback:false}]);}catch(e){setMessages(m=>[...m,{role:'assistant',text:e instanceof Error?e.message:'Crawler action failed.',fallback:true}]);}finally{setSyncing(false)}}
-return <main className="shell"><header><button className="icon quiet" onClick={()=>setMenu(!menu)} aria-label="Menu"><Menu size={18}/></button><div className="brand"><div className="brandmark"><Sparkles size={17}/></div><div><strong>College Knowledge Assistant</strong><small>Official PCCOE information • Sources included</small></div></div><a className="site-pill" href="https://www.pccoepune.com/" target="_blank" rel="noreferrer">PCCOE Pune <span>↗</span></a></header>{menu&&<aside><button onClick={()=>void newChat()}><Plus size={16}/> New chat</button><button onClick={()=>{setMenu(false);picker.current?.click()}}><FileUp size={16}/> Add a document</button><button onClick={()=>{setMenu(false);void syncSources()}} disabled={syncing}><ShieldCheck size={16}/> {syncing?'Working…':crawlStatus?.running?'Stop PCCOE crawl':'Start / resume PCCOE crawl'}</button><small className="crawl-status">Crawler: {crawlStatus?.running?'running':crawlStatus?.resumable?'stopped — saved work can resume':crawlStatus?.status||'checking'}{crawlStatus?.running?` · ${crawlStatus.queued??0} queued`:''}</small><small className="crawl-status">Progress is saved locally. An interrupted crawl resumes after restart.</small></aside>}<input ref={picker} type="file" accept=".pdf,.docx,.txt,.md" hidden onChange={e=>void uploadFile(e.target.files?.[0])}/>
-<section className="conversation">{messages.length===0?<div className="welcome"><div className="hero-icon"><Sparkles size={23}/></div><h1>How can I help you?</h1><p>Ask anything. I’ll use conversation context for general questions and search official PCCOE sources when you ask about college-specific facts.</p>{chunks===0&&<div className="empty-library"><strong>Your source library is empty</strong><span>Import a PDF, DOCX or text file, or start the official PCCOE crawl.</span><button onClick={()=>picker.current?.click()}><FileUp size={14}/> Add a document</button><button onClick={()=>void syncSources()} disabled={syncing}><ShieldCheck size={14}/> {syncing?'Working…':crawlStatus?.running?'Stop PCCOE crawl':'Start / resume PCCOE crawl'}</button><small>Crawl controls require your local admin token.</small></div>}<div className="cards">{ideas.map(([title,desc,Icon])=><button className="suggestion" key={title} onClick={()=>send(title)}><span className="card-icon"><Icon size={16}/></span><strong>{title}</strong><small>{desc}</small></button>)}</div><div className="trust"><ShieldCheck size={14}/>{chunks===null?'Connecting to the source library…':`${chunks} indexed source chunks • Answers link to their sources`}</div></div>:<div className="messages">{messages.map((m,i)=><article className={'message '+m.role} key={i}><div className="avatar">{m.role==='assistant'?<Sparkles size={15}/>:<span>You</span>}</div><div className="bubble"><div className="who">{m.role==='assistant'?(m.generation==='general-model'?'Assistant':'Assistant · PCCOE'):'You'}{m.role==='assistant'&&<span className={'verified '+(m.fallback?'unverified':'')}>{m.generation==='general-model'?'• General answer':m.fallback?'• Not verified':(m.sources?.length??0)>0?'• Sources linked':m.text.includes('?')?'• Follow-up question':'• Source library updated'}</span>}</div>{m.role==='assistant'?<div className="answer-text">{renderAnswer(m.text)}</div>:<p>{m.text}</p>}{(m.sources?.length??0)>0&&<div className="sources"><b>References</b>{m.sources?.map((s,j)=><a key={j} href={s.url} target="_blank" rel="noreferrer">{s.id?`${s.id} `:''}{s.title}{s.page?` · page ${s.page}`:''}<span>↗</span></a>)}</div>}</div></article>)}{busy&&<div className="loading"><span/> Understanding your question and conversation context; checking official PCCOE sources when relevant…</div>}</div>}</section>
-<footer><div className="composer"><textarea value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();void send()}}} placeholder="Ask anything…" rows={1}/><button className="send" disabled={!input.trim()||busy} onClick={()=>void send()} aria-label="Send"><ArrowUp size={18}/></button></div><p>{provider==='mock'?'General chat and multilingual replies need a configured Gemini, Groq, or Ollama provider. ':provider==='unknown'?'Ask anything; configure an AI provider for general chat. ':'Ask anything. PCCOE-specific facts should be checked against linked sources. '}AI can make mistakes.</p></footer></main>}
+
+export default function App(){
+  const [messages,setMessages]=useState<Message[]>([]);
+  const [input,setInput]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [menu,setMenu]=useState(false);
+  const [session,setSession]=useState('browser-session');
+  const [chunks,setChunks]=useState<number|null>(null);
+  const [provider,setProvider]=useState('unknown');
+  const [crawlStatus,setCrawlStatus]=useState<CrawlStatus|null>(null);
+  const picker=useRef<HTMLInputElement>(null);
+
+  async function refreshHealth(){
+    try{const response=await fetch('/health');const data=await response.json();setChunks(Number(data.chunks)||0);setProvider(String(data.provider||'unknown'))}
+    catch{setChunks(null);setProvider('unknown')}
+  }
+  async function refreshCrawlStatus(){
+    try{const response=await fetch('/api/scraper/status');if(response.ok)setCrawlStatus(await response.json())}
+    catch{}
+  }
+  async function newChat(){
+    try{
+      const response=await fetch('/api/chat/new',{method:'POST'});const data=await response.json();
+      setSession(data.session_id);localStorage.setItem('pccoe-chat-session',data.session_id);
+    }catch{
+      const id=crypto.randomUUID();setSession(id);localStorage.setItem('pccoe-chat-session',id);
+    }
+    setMessages([]);setMenu(false);
+  }
+
+  useEffect(()=>{
+    let active=true;
+    void refreshHealth();
+    (async()=>{
+      const saved=localStorage.getItem('pccoe-chat-session');
+      if(saved){
+        try{
+          const response=await fetch(`/api/chat/${encodeURIComponent(saved)}`);
+          if(response.ok){
+            const data=await response.json();
+            if(active){setSession(saved);setMessages((data.messages||[]).map((message:Message)=>({...message,sources:message.sources||[]})));return}
+          }
+        }catch{}
+      }
+      if(active)await newChat();
+    })();
+    return()=>{active=false};
+  },[]);
+  useEffect(()=>{
+    void refreshCrawlStatus();
+    const timer=window.setInterval(()=>void refreshCrawlStatus(),5000);
+    return()=>window.clearInterval(timer);
+  },[]);
+
+  async function send(text=input){
+    if(!text.trim()||busy)return;
+    setMessages(current=>[...current,{role:'user',text}]);setInput('');setBusy(true);
+    try{
+      const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,session_id:session})});
+      const data=await response.json();
+      if(!response.ok)throw new Error(data.detail||'The assistant could not process that question.');
+      setMessages(current=>[...current,{role:'assistant',text:data.answer||'I could not verify that from the available college sources. Try a more specific question.',sources:data.sources||[],fallback:Boolean(data.fallback),generation:data.generation}]);
+    }catch(error){
+      setMessages(current=>[...current,{role:'assistant',text:error instanceof Error?error.message:'I can’t reach the assistant service right now. Please try again shortly.',sources:[],fallback:true}]);
+    }finally{setBusy(false)}
+  }
+  async function uploadFile(file?:File){
+    if(!file)return;
+    setBusy(true);
+    try{
+      const form=new FormData();form.append('file',file);
+      const response=await fetch('/ingest',{method:'POST',body:form});const data=await response.json();
+      if(!response.ok)throw new Error(data.detail||'Upload failed');
+      setMessages(current=>[...current,{role:'assistant',text:`Added ${file.name} to the source library (${data.chunks_added} searchable chunks). Ask a question about it and the answer will link back to your document.`,sources:[],fallback:false}]);
+      await refreshHealth();
+    }catch(error){
+      setMessages(current=>[...current,{role:'assistant',text:error instanceof Error?error.message:'Upload failed.',fallback:true}]);
+    }finally{setBusy(false);if(picker.current)picker.current.value=''}
+  }
+
+  return <main className="shell">
+    <header>
+      <button className="icon quiet" onClick={()=>setMenu(!menu)} aria-label="Menu"><Menu size={18}/></button>
+      <div className="brand"><div className="brandmark"><Sparkles size={17}/></div><div><strong>College Knowledge Assistant</strong><small>Official PCCOE information • Sources included</small></div></div>
+      <a className="site-pill" href="https://www.pccoepune.com/" target="_blank" rel="noreferrer">PCCOE Pune <span>↗</span></a>
+    </header>
+    {menu&&<aside>
+      <button onClick={()=>void newChat()}><Plus size={16}/> New chat</button>
+      <button onClick={()=>{setMenu(false);picker.current?.click()}}><FileUp size={16}/> Add a document</button>
+      <small className="crawl-status">Live cache: {crawlStatus?.cached_sources??0} source URLs</small>
+      <small className="crawl-status">Public PCCOE pages are fetched when needed and cached temporarily in memory. Restarting clears the cache.</small>
+    </aside>}
+    <input ref={picker} type="file" accept=".pdf,.docx,.txt,.md" hidden onChange={event=>void uploadFile(event.target.files?.[0])}/>
+    <section className="conversation">
+      {messages.length===0?<div className="welcome">
+        <div className="hero-icon"><Sparkles size={23}/></div>
+        <h1>How can I help you?</h1>
+        <p>Ask anything. I’ll use conversation context for general questions and search official PCCOE sources when you ask about college-specific facts.</p>
+        {chunks===0&&<div className="empty-library">
+          <strong>Your source library is empty</strong>
+          <span>Ask a PCCOE question to fetch relevant public pages when needed, or import your own document.</span>
+          <button onClick={()=>picker.current?.click()}><FileUp size={14}/> Add a document</button>
+          <small>New live pages stay in a temporary memory cache; robots.txt and public-site limits are respected.</small>
+        </div>}
+        <div className="cards">{ideas.map(([title,desc,Icon])=><button className="suggestion" key={title} onClick={()=>send(title)}><span className="card-icon"><Icon size={16}/></span><strong>{title}</strong><small>{desc}</small></button>)}</div>
+        <div className="trust"><ShieldCheck size={14}/>{chunks===null?'Connecting to the source library…':`${chunks} existing indexed chunks • Live pages cached temporarily`}</div>
+      </div>:<div className="messages">
+        {messages.map((message,index)=><article className={'message '+message.role} key={index}>
+          <div className="avatar">{message.role==='assistant'?<Sparkles size={15}/>:<span>You</span>}</div>
+          <div className="bubble">
+            <div className="who">{message.role==='assistant'?(message.generation==='general-model'?'Assistant':'Assistant · PCCOE'):'You'}{message.role==='assistant'&&<span className={'verified '+(message.fallback?'unverified':'')}>{message.generation==='general-model'?'• General answer':message.fallback?'• Not verified':(message.sources?.length??0)>0?'• Sources linked':message.text.includes('?')?'• Follow-up question':'• Source library updated'}</span>}</div>
+            {message.role==='assistant'?<div className="answer-text">{renderAnswer(message.text)}</div>:<p>{message.text}</p>}
+            {(message.sources?.length??0)>0&&<div className="sources"><b>References</b>{message.sources?.map((source,index)=><a key={index} href={source.url} target="_blank" rel="noreferrer">{source.id?`${source.id} `:''}{source.title}{source.page?` · page ${source.page}`:''}<span>↗</span></a>)}</div>}
+          </div>
+        </article>)}
+        {busy&&<div className="loading"><span/> Understanding your question and conversation context; checking official PCCOE sources when relevant…</div>}
+      </div>}
+    </section>
+    <footer>
+      <div className="composer">
+        <textarea value={input} onChange={event=>setInput(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void send()}}} placeholder="Ask anything…" rows={1}/>
+        <button className="send" disabled={!input.trim()||busy} onClick={()=>void send()} aria-label="Send"><ArrowUp size={18}/></button>
+      </div>
+      <p>{provider==='mock'?'General chat and multilingual replies need a configured Gemini, Groq, or Ollama provider. ':provider==='unknown'?'Ask anything; configure an AI provider for general chat. ':'Ask anything. PCCOE-specific facts should be checked against linked sources. '}AI can make mistakes.</p>
+    </footer>
+  </main>
+}

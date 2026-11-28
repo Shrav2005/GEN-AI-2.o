@@ -84,6 +84,7 @@ class Settings(BaseSettings):
     admin_token: str = ""
     confidence_threshold: float = 0.50
     live_web_fallback: bool = True
+    crawl_mode: str = "on_demand_memory"
     max_crawl_pages: int = 5000
     max_crawl_queue_urls: int = 50000
     crawl_interval_hours: int = 24
