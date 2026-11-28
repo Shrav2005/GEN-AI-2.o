@@ -2317,10 +2317,27 @@ BET25MDxx MDM MDM3 3 _ _ 3 3 _ _ 1 20 20 60 _ _ _ 100"""
         self.assertEqual(detect_fee_subtopic("tuition fee for engineering"),"tuition")
         self.assertEqual(detect_fee_subtopic("fees"),"generic_fee")
         self.assertIsNone(clarify_if_underspecified("fees"))
+        broad_question="what is fees of pccoe"
+        self.assertTrue(is_fee_category_breakdown_query(broad_question))
+        self.assertIn("complete_list",analyze_query(broad_question)["requested_information"])
+        self.assertTrue(wants_comprehensive_answer(broad_question))
         question="tell me category wise fees for pccoe"
         self.assertTrue(is_fee_category_breakdown_query(question))
         self.assertIn("complete_list",analyze_query(question)["requested_information"])
         self.assertTrue(wants_comprehensive_answer(question))
+
+    def test_generic_fee_overview_does_not_get_blocked_by_program_clarification(self):
+        with patch.object(settings,"llm_provider","groq"), \
+             patch.object(settings,"groq_api_key","unit-test-key"), \
+             patch.object(settings,"gemini_api_key",""), \
+             patch("app.main._model_query_plan",return_value=((),"Which program do you mean?",True)), \
+             patch("app.main.knowledge_agent.retrieve",return_value=[]), \
+             patch("app.main.collection.get",return_value={}), \
+             patch("app.main._live_web_answer",return_value=None) as live:
+            result=answer("what is fees of pccoe")
+        self.assertEqual(result["generation"],"insufficient-category-fee-evidence")
+        self.assertNotEqual(result["generation"],"clarification")
+        live.assert_called_once()
 
     def test_category_wise_fee_answer_keeps_programs_and_routes_separate(self):
         schedules=[
@@ -2381,6 +2398,28 @@ BET25MDxx MDM MDM3 3 _ _ 3 3 _ _ 1 20 20 60 _ _ _ 100"""
         self.assertIn("MCA — CAP",result["answer"])
         self.assertNotIn("Here is the relevant information I could extract",result["answer"])
         self.assertEqual(len(result["sources"]),4)
+
+        old_promo={
+            "text":"B.Voc Programs Pune — Skill-Based Degrees | Check eligibility, fees & apply now! Academic year 2021-2022",
+            "metadata":{
+                "title":"B.Voc Programs Pune - Skill-Based Degrees | PCCOE",
+                "url":"https://www.pccoepune.com/bvoc-programs.php",
+                "category":"Tuition and fees",
+                "department":"Institution-wide",
+            },
+            "rank_score":0.99,
+            "score":0.99,
+        }
+        with patch("app.main.collection.get",return_value=stored), \
+             patch("app.main.knowledge_agent.retrieve",return_value=[old_promo]), \
+             patch("app.main._refresh_retrieved_sources"):
+            broad_result=answer("what is fees of pccoe")
+        self.assertIn("PCCOE category-wise fees (2026-27)",broad_result["answer"])
+        self.assertIn("First-year B.Tech — CAP",broad_result["answer"])
+        self.assertIn("MCA — CAP",broad_result["answer"])
+        self.assertNotIn("B.Voc Programs Pune",broad_result["answer"])
+        self.assertNotIn("2021-2022",broad_result["answer"])
+        self.assertFalse(broad_result["fallback"])
 
     def test_missing_department_does_not_prevent_broad_official_search(self):
         self.assertIsNone(clarify_if_underspecified("Who is the HOD?"))

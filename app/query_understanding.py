@@ -143,16 +143,17 @@ def detect_fee_subtopic(question: str):
     return None
 
 def is_fee_category_breakdown_query(question: str):
-    """Identify fee questions that ask for amounts grouped by admission category."""
-    return bool(
-        detect_fee_subtopic(question)
-        and re.search(
-            r"\bcategory[-\s]?wise\b|\bfee[s]?\s+by\s+categor(?:y|ies)\b|"
-            r"\badmission categor(?:y|ies)\b|\ball categor(?:y|ies)\b",
-            question or "",
-            re.I,
-        )
+    """Identify explicit category requests and broad fee questions needing an overview."""
+    subtopic=detect_fee_subtopic(question)
+    if not subtopic:
+        return False
+    explicit_category_request=re.search(
+        r"\bcategory[-\s]?wise\b|\bfee[s]?\s+by\s+categor(?:y|ies)\b|"
+        r"\badmission categor(?:y|ies)\b|\ball categor(?:y|ies)\b",
+        question or "",
+        re.I,
     )
+    return bool(explicit_category_request or subtopic=="generic_fee")
 
 def analyze_query(question: str):
     """Produce an auditable query plan; it never supplies factual answers."""

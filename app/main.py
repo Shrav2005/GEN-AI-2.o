@@ -3466,7 +3466,7 @@ def answer(question,history=None):
         _model_query_plan(contextual_question,conversation_context)
         if use_model_planner else ((),None,False)
     )
-    if model_clarification:
+    if model_clarification and not is_fee_category_breakdown_query(contextual_question):
         return {"answer":_translate_grounded_answer(question,model_clarification),"sources":[],"confidence":None,"fallback":True,"generation":"clarification"}
     if not planner_available:
         clarification=clarify_if_underspecified(question,contextual_question)
@@ -3620,11 +3620,15 @@ def answer(question,history=None):
     if category_wise_fee_query:
         fee_result=_format_category_wise_fee_answer(effective_question,hits)
         if fee_result is None:
+            live=_live_web_answer(answer_question,history)
+            if live:
+                return live
             year=extract_academic_year(effective_question)
             period=f" for {year}" if year else ""
             message=(
-                f"I couldn’t verify an indexed official PCCOE category-wise fee schedule{period}. "
-                "I’m not substituting unrelated fee snippets or another program’s amounts."
+                f"I couldn’t verify a current official PCCOE fee schedule{period}. "
+                "I’m not substituting an unrelated program page or promotional snippet. "
+                "Tell me your program and admission route if you want me to narrow the lookup."
             )
             return {
                 "answer":_translate_grounded_answer(question,message),
@@ -3707,7 +3711,7 @@ def answer(question,history=None):
             "answer":generated,
             "sources":source_list,
             "confidence":round(confidence,3),
-            "fallback":generation!="model",
+            "fallback":not bool(source_list),
             "generation":generation,
             "last_checked":datetime.now(timezone.utc).isoformat(),
         }
