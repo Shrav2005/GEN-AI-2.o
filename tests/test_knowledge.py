@@ -9,7 +9,7 @@ from collections import deque
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
-from fastapi import BackgroundTasks
+from fastapi import BackgroundTasks, HTTPException
 
 from pypdf import PdfWriter
 
@@ -30,6 +30,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             patch.object(settings,"llm_provider","mock"),
             patch.object(settings,"gemini_api_key",""),
             patch.object(settings,"groq_api_key",""),
+            patch.object(settings,"source_storage_mode","persistent"),
             patch.object(settings,"crawl_mode","persistent"),
         ]
         for provider_patch in self.provider_patches:
@@ -901,14 +902,18 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertIn("couldn’t extract its contents",result["answer"])
         self.assertNotIn("go to the website",result["answer"].lower())
 
-    def test_crawler_controls_do_not_require_an_admin_token(self):
+    def test_persistent_crawler_controls_require_an_admin_token(self):
         background=BackgroundTasks()
-        with patch("app.main.crawler.running",False):
-            result=asyncio.run(scraper_sync(background))
+        with patch.object(settings,"admin_token","test-admin-token"), \
+             patch("app.main.crawler.running",False):
+            with self.assertRaises(HTTPException):
+                asyncio.run(scraper_sync(background))
+            result=asyncio.run(scraper_sync(background,x_admin_token="test-admin-token"))
         self.assertEqual(result,{"status":"started"})
         self.assertEqual(len(background.tasks),1)
-        with patch("app.main.crawler.request_stop",return_value={"status":"stopping","running":True}) as stop:
-            result=scraper_stop()
+        with patch.object(settings,"admin_token","test-admin-token"), \
+             patch("app.main.crawler.request_stop",return_value={"status":"stopping","running":True}) as stop:
+            result=scraper_stop(x_admin_token="test-admin-token")
         stop.assert_called_once_with()
         self.assertEqual(result["status"],"stopping")
 
@@ -2420,6 +2425,20 @@ BET25MDxx MDM MDM3 3 _ _ 3 3 _ _ 1 20 20 60 _ _ _ 100"""
         self.assertNotIn("B.Voc Programs Pune",broad_result["answer"])
         self.assertNotIn("2021-2022",broad_result["answer"])
         self.assertFalse(broad_result["fallback"])
+
+    def test_live_only_fee_question_uses_fresh_sources_without_index_retrieval(self):
+        expected={
+            "answer":"Live fee overview",
+            "sources":[{"title":"Official fee schedule","url":"https://www.pccoepune.com/fee-structure.php"}],
+            "fallback":False,
+        }
+        with patch.object(settings,"source_storage_mode","memory"), \
+             patch("app.main._live_web_answer",return_value=expected) as live, \
+             patch("app.main.knowledge_agent.retrieve") as retrieve:
+            result=answer("what is fees of pccoe")
+        self.assertEqual(result,expected)
+        live.assert_called_once()
+        retrieve.assert_not_called()
 
     def test_missing_department_does_not_prevent_broad_official_search(self):
         self.assertIsNone(clarify_if_underspecified("Who is the HOD?"))

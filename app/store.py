@@ -8,8 +8,11 @@ import chromadb
 from .config import settings
 from .taxonomy import DEPARTMENT_HOSTS, infer_department, resolve_department
 
-os.makedirs(settings.chroma_path, exist_ok=True)
-client = chromadb.PersistentClient(path=settings.chroma_path)
+if settings.source_storage_mode == "persistent":
+    os.makedirs(settings.chroma_path, exist_ok=True)
+    client = chromadb.PersistentClient(path=settings.chroma_path)
+else:
+    client = chromadb.EphemeralClient()
 collection = client.get_or_create_collection("pccoe_sources", metadata={"hnsw:space":"cosine"})
 
 @contextmanager
@@ -189,6 +192,8 @@ def _chunks(text, size=1150, overlap=160):
 
 def add_document(text, metadata):
     """Index one source incrementally; replace stale chunks only after changed chunks upsert."""
+    if settings.source_storage_mode != "persistent":
+        return 0
     text="\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
     if not text: return 0
     chunks=_chunks(text)

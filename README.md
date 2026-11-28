@@ -1,40 +1,44 @@
 # PCCOE College Knowledge Assistant
 
-A locally run PCCOE student assistant with source-grounded chat and query-time access to public PCCOE pages. Newly fetched pages are cached temporarily in memory rather than added to the persistent index.
+A PCCOE-focused assistant with account-based login, private conversation history, and query-time access to official PCCOE pages. The default source mode is live-only: fetched website content is parsed in memory and is not written to a persistent search index. Accounts and chat transcripts are stored locally in SQLite.
 
 ## Start the project
 
 1. Install Python 3.11+ dependencies with `pip install -r requirements.txt` and JavaScript dependencies with `npm install`.
-2. Copy `.env.example` to `.env`. With `LLM_PROVIDER=auto`, the app uses Gemini when `GEMINI_API_KEY` is set, otherwise Groq when `GROQ_API_KEY` is set, and otherwise a local extractive answerer. You can set `LLM_PROVIDER=gemini`, `groq`, or `mock` to explicitly select a provider.
-3. The default `CRAWL_MODE=on_demand_memory` does not start a full crawl or read/write crawl checkpoints. When indexed evidence is insufficient, the assistant can discover and fetch relevant public PCCOE sources for that question.
+2. Copy `.env.example` to `.env`. Set `JWT_SECRET_KEY` to a random value of at least 32 characters (for example, generate one with `python -c "import secrets; print(secrets.token_urlsafe(48))"`). Keep `.env` private.
+3. Configure `GEMINI_API_KEY` or `GROQ_API_KEY` for live official-source discovery and model-written answers. With `LLM_PROVIDER=auto`, Gemini is preferred, then Groq; without a key, the app cannot search the live web.
 4. Start the API with `uvicorn app.main:app --reload --port 8000`.
-5. In a second terminal, run `npm run dev`; open the Vite URL printed in that terminal.
+5. In a second terminal, run `npm run dev`; open the Vite URL printed in that terminal, create an account, and sign in.
 
-Keep `.env` private. The API keys previously pasted in chat should be revoked and replaced; they are not included in this project.
+Keep `.env` private. Production must set `ENVIRONMENT=production`, a stable `JWT_SECRET_KEY`, and `FRONTEND_ORIGIN` to the HTTPS app origin. Production cookies are Secure/HttpOnly, API documentation is disabled, and the API should be served only behind HTTPS. Do not use the development fallback JWT key in production.
 
 ### Windows quick start
 
 After dependencies are installed, run `powershell -ExecutionPolicy Bypass -File .\start-project.ps1` from the project folder. The launcher selects free local ports, opens separate PowerShell windows for the API and frontend, configures the frontend proxy to that API, waits for both servers to respond, and prints the app URL. Use the printed URL if another project is already using the default ports. Leave both server windows open while using the app; closing them stops their respective server.
 
-Add a private `GEMINI_API_KEY` or `GROQ_API_KEY` to `.env` for live source discovery, LLM-generated answers, and cloud scanned-PDF OCR. Without a provider key, the app cannot perform model-backed live discovery; it uses the existing local index and no-key answer fallback. Revoke and replace any API keys previously pasted in chat.
+Add a private `GEMINI_API_KEY` or `GROQ_API_KEY` to `.env` for live source discovery, LLM-generated answers, and cloud scanned-PDF OCR. Without a provider key, live discovery is unavailable and PCCOE questions fail closed rather than using an old source index.
 
 ## PCCOE source updates
 
 The crawler is restricted to PCCOE Pune's main site and its official department, research, special-interest-group and i-MACE hosts. Unrelated institutions in the PCET group, including PCCOER, are excluded even when pages link to them. The host allowlist is applied to discovered links, sitemap entries and redirects; each allowed host's `robots.txt` remains authoritative.
 
-The default on-demand mode checks only public PCCOE Pune hosts and respects each host's `robots.txt`; it does not bypass login pages or fetch authenticated admin/ERP content. Live HTML, JSON/XML, PDF, Office, and CSV responses are parsed when supported, then held in a process-local cache for up to five minutes (maximum 64 source URLs and 8,192 text chunks). Cache entries expire, are evicted when full, and disappear when the API restarts. A cold live lookup may take longer than a cached follow-up and depends on provider search availability. No new live-page chunks or crawl checkpoints are written to disk in this mode. Any checkpoint left by an earlier run is ignored, not deleted.
+The default `SOURCE_STORAGE_MODE=memory` checks only public PCCOE Pune hosts and respects each host's `robots.txt`; it does not bypass login pages or fetch authenticated admin/ERP content. Live HTML, JSON/XML, PDF, Office, and CSV responses are parsed when supported, then held in a bounded process-local cache for up to five minutes. It uses Chroma's in-memory client, does not open or search an old on-disk Chroma corpus, and does not write website chunks, FTS rows, or crawl checkpoints. The temporary source cache disappears when the API restarts. A cold live lookup depends on provider search availability and source-host response time.
 
-The existing Chroma/SQLite library is left untouched and can still be searched; user-uploaded documents and conversation history continue to use their existing storage behavior. Set `CRAWL_MODE=persistent` only if you explicitly want the legacy full-site crawl and its on-disk checkpoints. The status endpoint is `GET /api/scraper/status`; indexed-source inventory is paginated with `GET /api/sources?limit=500&offset=0`; host, department, and topic coverage is available with `GET /api/coverage`. Audit endpoints inspect the existing local index. On Windows, Chroma defaults to `%LOCALAPPDATA%\\PCCOE-Knowledge-Assistant\\chroma`; override with `CHROMA_PATH` if needed.
+Account records and per-account chat transcripts (including assistant answers and cited source links) are stored in `DATA_PATH/conversations.sqlite3`. JWTs are kept in an HttpOnly cookie rather than browser storage. Each account can create, reopen, and delete its own chats; conversation IDs are checked against the authenticated account on every request. Legacy anonymous conversations have no owner and are not exposed through the authenticated API.
+
+The default live-only mode disables document uploads because the existing upload path writes into a shared source library. It also ignores any old Chroma files without deleting them. `SOURCE_STORAGE_MODE=persistent` is a deliberate opt-in to the legacy on-disk source index; it is not appropriate when source content must remain unpersisted. The status endpoint is `GET /api/scraper/status`. Source inventory and coverage audit routes require the configured `X-Admin-Token`.
+
+The SQLite account/chat store is suitable for a single-instance deployment with durable storage and backups. For multiple API replicas, move that store to a managed database and configure shared rate limiting before scaling; do not put SQLite on an arbitrary network share. Configure rate limiting, email verification/password recovery, monitoring, and an HTTPS reverse proxy before opening public registration to the internet.
 
 On-demand parsing handles readable HTML, JSON/XML, PDFs, Office documents, and CSV when supported. PDF page metadata is retained for citations; OCR-derived text links to the source document, with page detail only when extraction provides it.
 
-The configured seed list is retained for `CRAWL_MODE=persistent`, the opt-in legacy crawler. On-demand mode instead uses live search results and follows a small number of query-relevant official links. Coverage depends on provider results, allowed domains, host availability, supported document formats, and each host's `robots.txt`; it cannot guarantee that every PCCOE page or file is reachable. If a public host blocks automated access, ask the site owner for permission or an export.
+The configured seed list supports the opt-in legacy crawler only when both `SOURCE_STORAGE_MODE=persistent` and `CRAWL_MODE=persistent` are deliberately set. Live-only mode uses live search results and follows query-relevant official links. Coverage depends on provider results, allowed domains, host availability, supported document formats, and each host's `robots.txt`; it cannot guarantee that every PCCOE page or file is reachable. If a public host blocks automated access, ask the site owner for permission or an export.
 
-The assistant assumes an unspecified college means PCCOE and grounds PCCOE-specific claims in official source passages with citations. It searches the existing persistent index and the temporary live-page cache. If indexed evidence is weak, `LIVE_WEB_FALLBACK=true` can use Gemini Search grounding or Groq browser search to discover official URLs, fetch and parse those sources, cache their chunks in memory, and rerun retrieval. Search-generated text is never treated as evidence. The cache is temporary and does not become part of Chroma or SQLite. If live search is unavailable or a source is blocked, the assistant uses available indexed evidence or explains what could not be verified. Conversation history resolves references but previous assistant answers are not factual evidence. Run `python -m app.evaluate` to measure retrieval/source coverage; it does not assess factual correctness of generated responses.
+The assistant assumes an unspecified college means PCCOE and grounds PCCOE-specific claims in official source passages with citations. In live-only mode it discovers official URLs through configured provider search, fetches and parses those sources, and answers from the in-memory results. Search-generated text is never treated as evidence. The temporary cache does not become part of Chroma or SQLite. If live search is unavailable or a source is blocked, the assistant explains what could not be verified; it never silently falls back to an old source index. Conversation history resolves references but previous assistant answers are not factual evidence.
 
-For short, ambiguous, or weakly matched questions, the configured planner can propose up to three focused rewrites while retaining the original query and explicit constraints. Rewrites only influence which stored or temporarily cached passages are retrieved; they are never supplied as answer evidence. Planner rewrites cannot introduce a program constraint that the user did not specify. If the evidence filter rejects retrieved candidates, the assistant can make one additional bounded planner-backed retrieval attempt before abstaining. When no provider is configured or planning fails, retrieval continues with the original and existing deterministic query forms.
+For short, ambiguous, or weakly matched questions, the configured planner can propose up to three focused rewrites while retaining the original query and explicit constraints. Rewrites only influence which temporarily cached live passages are retrieved; they are never supplied as answer evidence. Planner rewrites cannot introduce a program constraint that the user did not specify. When no provider is configured or planning fails, the assistant does not fall back to stored website content.
 
-Institution-level questions about offered courses or programs are routed to official program-listing pages rather than curriculum PDFs. Broad list requests expand matching stored or cached source chunks and answer from extracted listing rows with citations; curriculum subjects are not treated as the college's program inventory. Completeness is limited to relevant official listings that are reachable and extracted.
+Institution-level questions about offered courses or programs are routed to official program-listing pages rather than curriculum PDFs. Broad list requests expand freshly fetched source chunks and answer from extracted listing rows with citations; curriculum subjects are not treated as the college's program inventory. Completeness is limited to relevant official listings that are reachable and extracted.
 
 Questions asking where to find a resource prefer its relevant official landing page. Indexed documents are included only when the query provides enough program, semester/year, or topic scope to match them; older schedules are labeled historical rather than current. Extractive fallback answers are kept to relevant passage lines, and the response only returns source references whose citation markers appear in the answer.
 
@@ -45,7 +49,7 @@ Image-only PDFs with little or no extractable text use configured provider OCR, 
 ```mermaid
 flowchart LR
   Q[Question and conversation context] --> P[Language and intent query planning]
-  P --> R[Hybrid retrieval: Chroma vectors plus SQLite FTS]
+  P --> R[Ephemeral retrieval from current live-page parses]
   R --> F[Score exact terms, meaning, department, date and source]
   F --> X[Refresh and parse the best matching official page]
   X --> W{Evidence sufficient?}
@@ -55,25 +59,25 @@ flowchart LR
   P --> G
   G --> A[Readable answer with source cards]
   A --> C[Short official citations with PDF page links]
-  S[Official PCCOE sites, PDFs and uploaded files] --> I[Crawler and document parser]
+  S[Official PCCOE sites and PDFs] --> I[Crawler and document parser]
   I --> R
 ```
 
-The language model does not train on, or memorize, the college website. It composes answers from retrieved evidence and can trigger dynamic source discovery when the indexed match is weak. Fetching remains limited to approved public PCCOE hosts and respects robots rules. Coverage depends on search results, host availability, supported formats, and robots permissions; the app cannot guarantee that every PCCOE page is reachable.
+The language model does not train on, or memorize, the college website. It composes answers from sources fetched for the current request. Fetching remains limited to approved public PCCOE hosts and respects robots rules. Coverage depends on search results, host availability, supported formats, and robots permissions; the app cannot guarantee that every PCCOE page is reachable.
 
 ## Audit checkpoint
 
-Historical retrieval evaluation on 2026-10-16 covered 104 English, Hindi, Hinglish and Marathi questions and found topic-relevant passages for 80 (77%). This was a retrieval-coverage proxy, not a factual-answer evaluation, and predates the current index and query-time flow. Run `python -m app.evaluate` against the existing local index for an updated index-only report; it does not measure uncached live sources.
+Historical retrieval evaluation on 2026-10-16 covered 104 English, Hindi, Hinglish and Marathi questions and found topic-relevant passages for 80 (77%). This was a retrieval-coverage proxy, not a factual-answer evaluation, and predates the current query-time flow. `python -m app.evaluate` evaluates a configured persistent index, not uncached live sources.
 
 The crawler respects robots.txt. If a PCCOE host blocks automated access, its pages are not scraped; query-time search can still discover accessible official pages elsewhere on PCCOE domains. Official 2026-27 fee PDFs are included as seeds.
 
-The local Chroma index may contain data from previous persistent crawls; on-demand mode leaves it untouched. `GET /api/scraper/status` reports the temporary cache count, while `GET /api/coverage` describes the existing index. Model availability depends on valid keys and quotas in the private server `.env`.
+The local Chroma index may contain data from previous persistent crawls; live-only mode neither reads nor deletes it. `GET /api/scraper/status` reports temporary cache counts. Model availability depends on valid keys and quotas configured privately in `.env`.
 
 ## Maintenance commands
 
 - `python -m app.evaluate_answers` scores the **answer text** against verified facts in `data/answer_bank.json`. Each item needs `must_include` groups (any spelling in a group counts) and optional `must_not_include` strings, filled from official pages after checking them. Items with no verified facts are reported as unscored and never counted as passes.
 
-- `python -m app.store --rebuild-lexical` regenerates the SQLite FTS index from Chroma. Run it once after upgrading, because Hindi and Marathi terms were not indexed lexically before this change and incremental crawls do not rewrite unchanged chunks.
+- `python -m app.store --rebuild-lexical` regenerates the SQLite FTS index for the opt-in persistent source mode only.
 - `python -m app.evaluate` writes the retrieval-coverage report; `--with-planner` adds model-written queries.
 - `requirements.txt` pins the versions this build was tested with. Upgrade deliberately and rerun the tests.
 
@@ -82,7 +86,7 @@ The local Chroma index may contain data from previous persistent crawls; on-dema
 - A log line `Grounded PCCOE answer generation failed; using extractive fallback` means the configured model call failed. The reason class (for example a rate-limit error) is in the same log line.
 - A failed model-planning call is retried after 30 seconds rather than cached for the life of the process.
 - Transient provider errors (timeouts, 5xx, connection drops) are retried up to twice with a total wait of at most six seconds. A 429 quota error is retried once for answers and not at all for query planning, which fails over to the other provider immediately.
-- Page footers (campus address, phone, email) are indexed once per host as the source "Site footer" rather than repeated in every page.
+- Page footers (campus address, phone, email) are deduplicated in the opt-in persistent source mode.
 - On Windows, DNS failures appear as `getaddrinfo failed`; live lookup may fail until DNS or the source host recovers.
-- The default on-demand mode does not produce crawler progress counters or checkpoints. `CRAWL_MODE=persistent` restores the legacy crawler behavior.
+- Live-only mode does not produce crawler progress checkpoints. Persistent crawling requires explicitly opting in to both source persistence and `CRAWL_MODE=persistent`.
 "# GENAI-2.0" 

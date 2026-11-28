@@ -8,22 +8,35 @@ import re
 import threading
 import sqlite3
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 import time
-from fastapi import FastAPI, HTTPException, UploadFile, File, Header, BackgroundTasks
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, UploadFile, File, Header, BackgroundTasks, Depends, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel,Field
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from .config import settings
+from .auth import (
+    check_login_attempt,
+    clear_auth_cookie,
+    create_access_token,
+    current_user,
+    hash_password,
+    normalize_email,
+    record_login_failure,
+    set_auth_cookie,
+    validate_auth_configuration,
+    verify_password,
+)
 from .store import collection,search,_terms
 from .agent import knowledge_agent, _looks_multilingual, _model_query_plan, _needs_model_query_plan
 from .ingest import ingest
 from . import crawler
 from .taxonomy import DEPARTMENT_HOSTS, extract_academic_year, infer_department, resolve_department
 from .query_understanding import analyze_query, detect_fee_subtopic, extract_named_person, is_person_profile_query, is_fee_category_breakdown_query, clarify_if_underspecified, scope_clarification_followup, syllabus_course_terms, wants_comprehensive_answer
-from .conversations import CONTEXT_MESSAGE_LIMIT, conversations
+from .conversations import CONTEXT_MESSAGE_LIMIT, DuplicateEmailError, conversations
 from .resilience import call_with_retry
 
 logger=logging.getLogger(__name__)
@@ -31,18 +44,55 @@ logger=logging.getLogger(__name__)
 def _note_failure(context,exc):
     """Record a non-fatal failure with its reason instead of silently continuing."""
     logger.warning("%s failed: %s: %s",context,type(exc).__name__,str(exc)[:200])
-app=FastAPI(title="PCCOE Knowledge Assistant",version="1.0.0")
-app.add_middleware(CORSMiddleware,allow_origins=[settings.frontend_origin],allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",allow_methods=["GET","POST"],allow_headers=["Content-Type","X-Admin-Token"])
+_production=settings.environment.casefold() in {"prod","production"}
+app=FastAPI(
+    title="PCCOE Knowledge Assistant",
+    version="1.0.0",
+    docs_url=None if _production else "/docs",
+    redoc_url=None if _production else "/redoc",
+    openapi_url=None if _production else "/openapi.json",
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[settings.frontend_origin],
+    allow_origin_regex=None if _production else r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_credentials=True,
+    allow_methods=["GET","POST","DELETE"],
+    allow_headers=["Content-Type","X-Admin-Token"],
+)
 scheduler=AsyncIOScheduler()
 _live_search_cooldown_until=0.0
 _source_refresh_lock=threading.Lock()
 _source_refresh_times={}
 _dynamic_lookup_lock=threading.Lock()
 _dynamic_lookup_cache={}
+
+@app.middleware("http")
+async def protect_authenticated_browser_requests(request:Request,call_next):
+    if (
+        request.method in {"POST","PUT","PATCH","DELETE"}
+        and request.cookies.get(settings.jwt_cookie_name)
+        and request.headers.get("origin")
+    ):
+        origin=request.headers["origin"].rstrip("/")
+        allowed=origin==settings.frontend_origin.rstrip("/")
+        if not _production and re.fullmatch(r"https?://(localhost|127\.0\.0\.1)(:\d+)?",origin):
+            allowed=True
+        if not allowed:
+            return JSONResponse({"detail":"Request origin is not allowed"},status_code=403)
+    response=await call_next(request)
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["X-Frame-Options"]="DENY"
+    response.headers["Referrer-Policy"]="strict-origin-when-cross-origin"
+    if _production:
+        response.headers["Strict-Transport-Security"]="max-age=31536000; includeSubDomains"
+    return response
+
 @app.on_event("startup")
 async def start_scheduler():
-    if settings.crawl_mode == "on_demand_memory":
-        logger.info("PCCOE pages will be fetched on demand and cached in memory")
+    validate_auth_configuration()
+    if settings.source_storage_mode != "persistent" or settings.crawl_mode == "on_demand_memory":
+        logger.info("PCCOE pages will be fetched on demand without a persistent source index")
         return
     # A fresh or interrupted installation should begin indexing on launch,
     # without requiring a user to trigger it from the interface.
@@ -58,8 +108,14 @@ async def start_scheduler():
 @app.on_event("shutdown")
 async def stop_scheduler():
     if scheduler.running: scheduler.shutdown(wait=False)
-class ChatRequest(BaseModel): message:str=Field(min_length=2,max_length=2000); session_id:str=Field(default="default",max_length=100)
+class ChatRequest(BaseModel): message:str=Field(min_length=2,max_length=2000); session_id:str=Field(min_length=1,max_length=64)
 class QueryRequest(BaseModel): query:str=Field(min_length=2,max_length=2000)
+class RegisterRequest(BaseModel):
+    email:str=Field(min_length=3,max_length=254)
+    password:str=Field(min_length=12,max_length=128)
+class LoginRequest(BaseModel):
+    email:str=Field(min_length=3,max_length=254)
+    password:str=Field(min_length=1,max_length=128)
 def require_admin(token):
     if not settings.admin_token or token!=settings.admin_token: raise HTTPException(401,"Administrator authentication required")
 
@@ -441,6 +497,51 @@ def _dynamic_pccoe_rag(question,history=None):
     global _live_search_cooldown_until
     roots=[item.strip().lower().lstrip(".") for item in settings.allowed_domains.split(",") if item.strip()]
     if not settings.live_web_fallback: return None
+    if crawler.is_memory_source_mode() and analyze_query(question).get("topic")=="fees":
+        fee_urls=[]
+        for value in settings.seed_urls.split(","):
+            url=value.strip()
+            parsed=urlsplit(url)
+            host=(parsed.hostname or "").casefold()
+            if (
+                parsed.scheme=="https"
+                and host in {"pccoepune.com","www.pccoepune.com"}
+                and "/pdf/fee-structure-" in parsed.path.casefold()
+                and crawler.safe_url(url)
+            ):
+                fee_urls.append(crawler.canonical(url))
+        fee_urls=list(dict.fromkeys(fee_urls))
+        for url in fee_urls:
+            crawler.discard_live_source(url)
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            futures={
+                executor.submit(
+                    crawler.refresh_live_source,
+                    url,
+                    timeout=12,
+                    query=question,
+                ):url
+                for url in dict.fromkeys(fee_urls)
+            }
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as exc:
+                    _note_failure("Live fee schedule refresh",exc)
+        fee_hits=crawler.search_live_cache(question,limit=80)
+        fee_result=_format_category_wise_fee_answer(question,fee_hits)
+        if fee_result:
+            answer_text,used=fee_result
+            references=source_references(used,max_sources=12)
+            if references:
+                return {
+                    "answer":answer_text,
+                    "sources":references,
+                    "confidence":0.98,
+                    "fallback":False,
+                    "generation":"live-fee-schedules",
+                    "last_checked":datetime.now(timezone.utc).isoformat(),
+                }
     recent=_conversation_context(history,max_messages=CONTEXT_MESSAGE_LIMIT,max_chars=48000)
     faculty_query=bool(
         re.search(r"\b(faculty|staff|professors?|teachers?)\b",question,re.I)
@@ -515,6 +616,8 @@ def _dynamic_pccoe_rag(question,history=None):
     indexed=[]
     for url,_ in found[:4]:
         try:
+            if crawler.is_memory_source_mode():
+                crawler.discard_live_source(url)
             crawler.refresh_live_source(url,timeout=10,query=question,related_limit=3)
             indexed.append(url)
         except Exception as exc:
@@ -635,8 +738,48 @@ def _refresh_retrieved_sources(question,hits,limit=1):
     )
     return bool(_queue_source_refreshes(urls,question,limit=limit,timeout=5,related_limit=1))
 
+def _refresh_live_evidence(question,hits,limit=1):
+    """Synchronously replace cached source evidence with freshly fetched pages."""
+    selected=[]
+    for hit in sorted(hits,key=lambda row:row.get("rank_score",row.get("score",0)),reverse=True):
+        metadata=hit.get("metadata",{})
+        url=metadata.get("source_key") or metadata.get("url")
+        if not url:
+            continue
+        if not crawler.safe_url(url):
+            continue
+        canonical=crawler.canonical(url)
+        if canonical in selected:
+            continue
+        selected.append(canonical)
+        if len(selected)>=limit:
+            break
+    for url in selected:
+        crawler.discard_live_source(url)
+    refreshed=[]
+    with ThreadPoolExecutor(max_workers=min(3,len(selected) or 1)) as executor:
+        futures={
+            executor.submit(
+                crawler.refresh_live_source,
+                url,
+                timeout=8,
+                query=question,
+                related_limit=1,
+            ):url
+            for url in selected
+        }
+        for future in as_completed(futures):
+            try:
+                if future.result()>0:
+                    refreshed.append(futures[future])
+            except Exception as exc:
+                _note_failure("Live evidence refresh",exc)
+    return refreshed
+
 def _live_web_answer(question,history=None):
     """Compatibility wrapper: live search discovers sources; RAG writes answers."""
+    if crawler.is_memory_source_mode():
+        return _dynamic_pccoe_rag(question,history)
     context=" ".join(str(row.get("content","")) for row in (history or [])[-2:] if row.get("role")=="user")
     key=re.sub(r"\W+"," ",question.casefold()).strip()+"|"+re.sub(r"\W+"," ",context.casefold()).strip()
     now=time.monotonic()
@@ -2207,10 +2350,12 @@ def _format_named_faculty_profile_answer(question,evidence,refresh=True):
                 continue
             if refreshed_count<=0:
                 continue
-            if settings.crawl_mode=="on_demand_memory":
+            if crawler.is_memory_source_mode():
                 source_rows=crawler.cached_source_hits(url)
             else:
                 source_rows=_indexed_source_hits(metadata.get("source_key") or url)
+        elif crawler.is_memory_source_mode():
+            source_rows=crawler.cached_source_hits(url)
         else:
             source_rows=[
                 hit for hit in evidence
@@ -3497,6 +3642,17 @@ def answer(question,history=None):
         or exam_timetable_query
         or analyze_query(effective_question).get("topic")=="schedules"
     )
+    if crawler.is_memory_source_mode() and analyze_query(effective_question).get("topic")=="fees":
+        live_fee_answer=_live_web_answer(answer_question,history)
+        if live_fee_answer:
+            return live_fee_answer
+        return {
+            "answer":"I couldn’t verify the current PCCOE fee schedule from the official pages just now. Please try again shortly.",
+            "sources":[],
+            "confidence":None,
+            "fallback":True,
+            "generation":"live-source-unavailable",
+        }
     calendar_urls=(
         _refresh_official_academic_calendars(effective_question)
         if academic_calendar_query and not source_location_query else []
@@ -3524,6 +3680,17 @@ def answer(question,history=None):
             hit for hit in hits
             if (hit.get("metadata",{}).get("source_id"),hit.get("metadata",{}).get("chunk"),hit.get("metadata",{}).get("url")) not in known
         ]
+    if crawler.is_memory_source_mode() and source_location_query:
+        live_location=_live_web_answer(answer_question,history)
+        if live_location:
+            return live_location
+        return {
+            "answer":"I couldn’t verify the current official PCCOE page for that resource just now. Please try again shortly.",
+            "sources":[],
+            "confidence":None,
+            "fallback":True,
+            "generation":"live-source-unavailable",
+        }
     if source_location_query:
         location_hits=hits
         if analyze_query(effective_question).get("topic")=="schedules":
@@ -3554,13 +3721,38 @@ def answer(question,history=None):
         location_result=_source_location_answer(effective_question,location_hits)
         if location_result:
             return location_result
-    # Treat the persistent index as a fast corpus-wide map, and re-parse the
-    # strongest matching official pages before composing an answer. A short
-    # URL cooldown avoids refetching the same page during rapid follow-ups.
+    # In live-only mode, refresh any cached candidate before using it as current
+    # evidence. Persistent-index mode retains its background refresh behavior.
+    live_refreshed_urls=set()
     if hits:
-        _refresh_retrieved_sources(effective_question,hits)
+        if crawler.is_memory_source_mode():
+            refresh_limit=3 if wants_comprehensive_answer(effective_question) else 1
+            live_refreshed_urls=set(_refresh_live_evidence(effective_question,hits,refresh_limit))
+            if live_refreshed_urls:
+                refreshed_hits=knowledge_agent.retrieve(
+                    contextual_question,
+                    limit=30 if syllabus_query or schedule_query or wants_comprehensive_answer(contextual_question) or analyze_query(contextual_question).get("topic")=="academic_policy" else 18,
+                    conversation_context=conversation_context,
+                    use_planner=False,
+                )
+                hits=[]
+                for hit in refreshed_hits:
+                    metadata=hit.get("metadata",{})
+                    source_url=metadata.get("source_key") or metadata.get("url") or ""
+                    if not source_url or not crawler.safe_url(source_url):
+                        continue
+                    if crawler.canonical(source_url) in live_refreshed_urls:
+                        hits.append(hit)
+            else:
+                hits=[]
+        else:
+            _refresh_retrieved_sources(effective_question,hits)
     if named_person_query:
-        person_result=_format_named_faculty_profile_answer(effective_question,hits)
+        person_result=_format_named_faculty_profile_answer(
+            effective_question,
+            hits,
+            refresh=not crawler.is_memory_source_mode(),
+        )
         if person_result:
             message,person_hits=person_result
             references=source_references(person_hits,max_sources=1)
@@ -3968,6 +4160,12 @@ def answer(question,history=None):
             for hit in profile_hits[:2]:
                 profile_url=hit.get("metadata",{}).get("url")
                 if profile_url:
+                    if (
+                        crawler.is_memory_source_mode()
+                        and crawler.canonical(profile_url) in live_refreshed_urls
+                    ):
+                        attempted=True
+                        continue
                     try:
                         crawler.refresh_live_source(profile_url,timeout=12)
                         attempted=True
@@ -4032,7 +4230,12 @@ def answer(question,history=None):
     generated,source_list,generation=_compose_grounded_answer(answer_question,composition_hits,history,extracted_context,max_sources=evidence_source_limit)
     return {"answer":generated,"sources":source_list,"confidence":round(confidence,3),"fallback":generation!="model","generation":generation,"last_checked":datetime.now(timezone.utc).isoformat()}
 @app.get("/health")
-def health(): return {"status":"ok","provider":settings.active_llm_provider(),"chunks":collection.count()}
+def health():
+    return {
+        "status":"ok",
+        "source_mode":"live-only" if crawler.is_memory_source_mode() else "persistent-index",
+        "provider":settings.active_llm_provider(),
+    }
 _SAFE_ERROR_RESULT={"answer":"Sorry, I couldn’t process that request just now. Please try again in a moment.","sources":[],"confidence":None,"fallback":True,"generation":"error"}
 
 def _answer_or_error(question,history=None):
@@ -4043,26 +4246,82 @@ def _answer_or_error(question,history=None):
         logger.exception("Answer generation failed")
         return dict(_SAFE_ERROR_RESULT)
 
+def _account_response(user):
+    return {"id":user["id"],"email":user["email"]}
+
+def _issue_login(response,user):
+    set_auth_cookie(response,create_access_token(user["id"]))
+    return {"user":_account_response(user)}
+
+@app.post("/api/auth/register",status_code=201)
+def register(req:RegisterRequest,response:Response):
+    try:
+        email=normalize_email(req.email)
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+    try:
+        user_id=conversations.create_user(email,hash_password(req.password))
+    except DuplicateEmailError as exc:
+        raise HTTPException(409,"An account with this email already exists") from exc
+    return _issue_login(response,{"id":user_id,"email":email})
+
+@app.post("/api/auth/login")
+def login(req:LoginRequest,response:Response):
+    try:
+        email=normalize_email(req.email)
+    except ValueError:
+        email=req.email.strip().casefold()[:254]
+    check_login_attempt(email)
+    user=conversations.user_by_email(email)
+    password_hash=user["password_hash"] if user else "invalid-password-hash"
+    if not verify_password(req.password,password_hash) or user is None:
+        record_login_failure(email)
+        raise HTTPException(401,"Email or password is incorrect")
+    record_login_failure(email,success=True)
+    return _issue_login(response,user)
+
+@app.post("/api/auth/logout")
+def logout(response:Response):
+    clear_auth_cookie(response)
+    return {"status":"ok"}
+
+@app.get("/api/auth/me")
+def auth_me(user=Depends(current_user)):
+    return {"user":_account_response(user)}
+
 @app.post("/query")
-def query(req:QueryRequest):
+def query(req:QueryRequest,user=Depends(current_user)):
     with crawler.prioritize_queries():
         return _answer_or_error(req.query)
 @app.post("/api/chat")
-def chat(req:ChatRequest):
+def chat(req:ChatRequest,user=Depends(current_user)):
+    if not conversations.exists(req.session_id,user["id"]):
+        raise HTTPException(404,"Conversation not found")
     with crawler.prioritize_queries():
-        history=conversations.history(req.session_id)
+        history=conversations.history(req.session_id,user_id=user["id"])
         result=_answer_or_error(req.message,history)
-        conversations.append_turn(req.session_id,req.message,result)
+        conversations.append_turn(req.session_id,req.message,result,user_id=user["id"])
         return result
 @app.post("/api/chat/new")
-def new_chat():
-    return {"session_id":conversations.create()}
+def new_chat(user=Depends(current_user)):
+    session_id=conversations.create(user["id"])
+    return {"session_id":session_id}
+@app.get("/api/chats")
+def list_chats(user=Depends(current_user)):
+    return {"items":conversations.list_for_user(user["id"])}
 @app.get("/api/chat/{session_id}")
-def get_chat(session_id:str):
-    if not conversations.exists(session_id): raise HTTPException(404,"Conversation not found")
-    return {"session_id":session_id,"messages":conversations.messages(session_id)}
+def get_chat(session_id:str,user=Depends(current_user)):
+    if not conversations.exists(session_id,user["id"]): raise HTTPException(404,"Conversation not found")
+    return {"session_id":session_id,"messages":conversations.messages(session_id,user_id=user["id"])}
+@app.delete("/api/chat/{session_id}")
+def delete_chat(session_id:str,user=Depends(current_user)):
+    if not conversations.delete_for_user(session_id,user["id"]):
+        raise HTTPException(404,"Conversation not found")
+    return {"status":"deleted"}
 @app.post("/ingest")
-async def upload(file:UploadFile=File(...)):
+async def upload(file:UploadFile=File(...),user=Depends(current_user)):
+    if crawler.is_memory_source_mode():
+        raise HTTPException(410,"Document uploads are disabled while source data is configured for live-only retrieval")
     data=await file.read(20_000_001)
     if len(data)>20_000_000: raise HTTPException(413,"File exceeds 20 MB limit")
     safe_name=os.path.basename(file.filename or "upload")
@@ -4076,29 +4335,37 @@ async def upload(file:UploadFile=File(...)):
     except ValueError as e: raise HTTPException(415,str(e))
     return {"filename":file.filename,"chunks_added":count}
 @app.get("/api/files/{name}")
-def local_file(name:str):
+def local_file(name:str,user=Depends(current_user)):
+    if crawler.is_memory_source_mode():
+        raise HTTPException(404,"Document not found")
     from pathlib import Path
     root=Path(settings.data_path,"uploads").resolve(); path=(root/name).resolve()
     if root not in path.parents or not path.is_file(): raise HTTPException(404,"Document not found")
     return FileResponse(path,filename=path.name)
 @app.get("/documents")
-def documents(limit:int=50):
+def documents(limit:int=50,x_admin_token:Optional[str]=Header(None)):
+    require_admin(x_admin_token)
     data=collection.get(limit=min(max(limit,1),200),include=["metadatas"])
     return {"items":data.get("metadatas",[]),"total":collection.count()}
 @app.get("/stats")
-def stats(): return {"chunks":collection.count(),"sync":crawler.status_snapshot(),"provider":settings.active_llm_provider()}
+def stats(x_admin_token:Optional[str]=Header(None)):
+    require_admin(x_admin_token)
+    return {"chunks":collection.count(),"sync":crawler.status_snapshot(),"provider":settings.active_llm_provider()}
 @app.get("/api/scraper/status")
 def scraper_status():
     status=crawler.status_snapshot()
     return {**status,"running":crawler.running,"resumable":crawler.has_pending_checkpoint()}
 @app.post("/api/scraper/sync")
-async def scraper_sync(background:BackgroundTasks):
-    if settings.crawl_mode == "on_demand_memory":
+async def scraper_sync(background:BackgroundTasks,x_admin_token:Optional[str]=Header(None)):
+    if crawler.is_memory_source_mode():
         return crawler.status_snapshot()
+    require_admin(x_admin_token)
     if crawler.running: return {"status":"already_running"}
     background.add_task(crawler.crawl); return {"status":"started"}
 @app.post("/api/scraper/stop")
-def scraper_stop():
+def scraper_stop(x_admin_token:Optional[str]=Header(None)):
+    if not crawler.is_memory_source_mode():
+        require_admin(x_admin_token)
     return crawler.request_stop()
 @app.get("/api/scraper/history")
 def scraper_history(x_admin_token:Optional[str]=Header(None)):
@@ -4119,6 +4386,8 @@ def _coverage_metadatas():
     local metadata table lets these endpoints audit the full collection in a
     few seconds. Fall back to bounded public-API pages if Chroma changes schema.
     """
+    if crawler.is_memory_source_mode():
+        return
     db_path=Path(settings.chroma_path).resolve()/"chroma.sqlite3"
     if not db_path.is_file():
         yield from _indexed_metadatas()
@@ -4164,7 +4433,8 @@ def _coverage_metadatas():
             connection.close()
 
 @app.get("/api/sources")
-def sources(limit:int=500,offset:int=0):
+def sources(limit:int=500,offset:int=0,x_admin_token:Optional[str]=Header(None)):
+    require_admin(x_admin_token)
     grouped={}
     for meta in _coverage_metadatas():
         key=meta.get("source_key") or meta.get("url")
@@ -4181,7 +4451,8 @@ def sources(limit:int=500,offset:int=0):
     return {"items":result[start:start+page_size],"total_sources":len(result),"total_chunks":collection.count(),"offset":start,"limit":page_size}
 
 @app.get("/api/coverage")
-def source_coverage():
+def source_coverage(x_admin_token:Optional[str]=Header(None)):
+    require_admin(x_admin_token)
     hosts={}; categories={}; departments={}; sources=set()
     indexed_urls=set()
     for meta in _coverage_metadatas():

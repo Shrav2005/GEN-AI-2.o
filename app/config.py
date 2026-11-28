@@ -11,6 +11,11 @@ _LOCAL_CHROMA_PATH = (
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    environment: str = "development"
+    jwt_secret_key: str = ""
+    jwt_cookie_name: str = "pccoe_access_token"
+    jwt_token_ttl_minutes: int = 720
+    source_storage_mode: str = "memory"
     # Automatically use a configured provider; retain the local extractive
     # answerer when the user has not added an API key.
     llm_provider: str = "auto"

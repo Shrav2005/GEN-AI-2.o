@@ -64,9 +64,12 @@ _PCCOE_PUNE_HOSTS = frozenset({
     "sig.pccoepune.com",
 })
 
+def is_memory_source_mode():
+    return settings.source_storage_mode != "persistent" or settings.crawl_mode == "on_demand_memory"
+
 def _write_json(path: Path, value: dict):
     """Persist legacy crawler state; memory-only mode never writes checkpoints."""
-    if settings.crawl_mode == "on_demand_memory":
+    if is_memory_source_mode():
         return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -78,7 +81,7 @@ def _write_json(path: Path, value: dict):
         pass
 
 def _read_json(path: Path):
-    if settings.crawl_mode == "on_demand_memory":
+    if is_memory_source_mode():
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -86,7 +89,7 @@ def _read_json(path: Path):
         return None
 
 _saved_status = _read_json(_status_path)
-if settings.crawl_mode == "on_demand_memory":
+if is_memory_source_mode():
     last_sync = {"status": "on_demand", "mode": settings.crawl_mode, "processed": 0, "failed": 0}
 elif isinstance(_saved_status, dict):
     last_sync = _saved_status
@@ -99,7 +102,7 @@ elif isinstance(_saved_status, dict):
         _write_json(_status_path, last_sync)
 
 def has_pending_checkpoint():
-    if settings.crawl_mode == "on_demand_memory":
+    if is_memory_source_mode():
         return False
     checkpoint = _read_json(_checkpoint_path)
     if isinstance(checkpoint, dict) and checkpoint.get("queue") and checkpoint.get("status") in {"running","interrupted","partial","stopped"}:
@@ -109,7 +112,7 @@ def has_pending_checkpoint():
 
 def needs_startup_crawl(now=None):
     """Resume legacy crawl work or refresh a stale index when persistent mode is enabled."""
-    if settings.crawl_mode == "on_demand_memory" or running:
+    if is_memory_source_mode() or running:
         return False
     if has_pending_checkpoint():
         return True
@@ -133,7 +136,7 @@ def needs_startup_crawl(now=None):
 def request_stop():
     """Ask an active persistent crawl to stop after its current request."""
     global _stop_requested
-    if settings.crawl_mode == "on_demand_memory":
+    if is_memory_source_mode():
         return {"status": "on_demand", "running": False}
     if not running:
         return {"status":"not_running","running":False}
@@ -147,7 +150,7 @@ def recover_interrupted_worker():
     status from a previous process must not suppress startup resume indefinitely.
     """
     global last_sync
-    if settings.crawl_mode == "on_demand_memory":
+    if is_memory_source_mode():
         return False
     saved = _read_json(_status_path)
     if not isinstance(saved, dict) or saved.get("status") != "running" or running:
@@ -214,7 +217,7 @@ def _error_summary(exc):
 
 def status_snapshot():
     """Return legacy crawl progress or current in-memory cache status."""
-    if settings.crawl_mode == "on_demand_memory":
+    if is_memory_source_mode():
         with _live_source_cache_lock:
             now = time.monotonic()
             expired = [key for key, (expires_at, _) in _live_source_cache.items() if expires_at <= now]
@@ -306,6 +309,12 @@ def cached_source_hits(url):
             return []
         _live_source_cache.move_to_end(source_url)
         return [{**row, "metadata": dict(row["metadata"])} for row in rows]
+
+def discard_live_source(url):
+    """Drop one public source from the volatile cache before a forced refresh."""
+    source_url = canonical(url)
+    with _live_source_cache_lock:
+        _live_source_cache.pop(source_url, None)
 
 def search_live_cache(query, limit=18):
     """Rank temporary live chunks by lexical overlap with the user's query."""
@@ -631,7 +640,7 @@ def _index_xml_source(url, body, extraction, query=None):
     return _store_live_text(text, metadata, query=query)
 
 def _store_live_text(text, metadata, query=None):
-    if settings.crawl_mode == "on_demand_memory":
+    if is_memory_source_mode():
         return _cache_live_documents([(text, metadata)], query=query)
     return add_document(text, metadata)
 
@@ -728,14 +737,14 @@ def refresh_live_source(url: str, timeout: float = 12, query: str | None = None,
             extension=Path(urlsplit(url).path).suffix.lower()
             if "pdf" in content_type or extension==".pdf" or response.content.startswith(b"%PDF"):
                 filename=urlsplit(url).path.rsplit("/",1)[-1] or "PCCOE document.pdf"
-                if settings.crawl_mode == "on_demand_memory":
+                if is_memory_source_mode():
                     from .ingest import extract
                     return _cache_live_documents(extract(filename,response.content,url),query=query)
                 from .ingest import ingest
                 return ingest(filename,response.content,url)
             if extension in {".docx",".pptx",".xlsx",".csv"} or "text/csv" in content_type:
                 filename=urlsplit(url).path.rsplit("/",1)[-1] or f"PCCOE document{extension}"
-                if settings.crawl_mode == "on_demand_memory":
+                if is_memory_source_mode():
                     from .ingest import extract
                     return _cache_live_documents(extract(filename,response.content,url),query=query)
                 from .ingest import ingest
@@ -1051,7 +1060,7 @@ async def add_sitemap(url: str, client: httpx.AsyncClient, queue: deque, visited
 
 async def crawl():
     global running, last_sync, _crawl_continuation_task, _stop_requested
-    if settings.crawl_mode == "on_demand_memory":
+    if is_memory_source_mode():
         return status_snapshot()
     if running:
         return {"status": "already_running"}
