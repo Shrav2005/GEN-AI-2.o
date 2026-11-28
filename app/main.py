@@ -22,7 +22,7 @@ from .agent import knowledge_agent, _looks_multilingual, _model_query_plan, _nee
 from .ingest import ingest
 from . import crawler
 from .taxonomy import DEPARTMENT_HOSTS, extract_academic_year, infer_department, resolve_department
-from .query_understanding import analyze_query, detect_fee_subtopic, clarify_if_underspecified, scope_clarification_followup, syllabus_course_terms, wants_comprehensive_answer
+from .query_understanding import analyze_query, detect_fee_subtopic, is_fee_category_breakdown_query, clarify_if_underspecified, scope_clarification_followup, syllabus_course_terms, wants_comprehensive_answer
 from .conversations import conversations
 from .resilience import call_with_retry
 
@@ -112,6 +112,8 @@ def generate(question, evidence, history=None, extracted_context=None, reference
             "Finish with a short **Official sources** list using only supplied citation labels and readable titles; never include raw URLs, metadata, or long filenames.",
         )
         system_prompt+=" For list questions, include every distinct matching item and table row supported by the supplied passages, group them by the source's labels, and preserve the year and scope; do not present partnerships as recruiters unless the source calls them recruiters."
+        if is_fee_category_breakdown_query(question):
+            system_prompt+=" For category-wise fee questions, preserve every category label and amount from the pre-extracted table exactly. Keep programs and CAP/A-CAP routes separate, retain the academic year, and do not replace admission-payable totals with FRA-approved or proposed fees."
         system_prompt+=" For multi-part questions, address each explicit part. For policies, identify which program, regulation, and date each passage governs; explain supported thresholds, consequences, exceptions, and next steps without generalizing one program's rule to everyone. Answer supported parts even if another detail is missing, state the precise evidence gap, and ask one focused follow-up only if the missing detail changes the answer."
         system_prompt+=" For requests asking where to find or access information, give the relevant official page or document location first; do not dump its retrieved contents. Summarize only details that answer the question, avoid raw OCR, metadata, or long filenames, and distinguish historical material from information verified as current."
     prompt=system_prompt+history_text+"\n\nQUESTION: "+question+("\n\nSOURCE PASSAGES:\n"+"\n\n".join(passages) if evidence else "")
@@ -2478,6 +2480,322 @@ def _format_placement_recruiters_answer(question,evidence):
         )
     return "\n".join(out),selected
 
+def _fee_category_schedule_kind(url):
+    path=urlsplit(str(url or "")).path.casefold()
+    if "direct-second-year-engg-cap" in path:
+        return "direct_second_year_btech_cap","Direct-entry B.Tech","CAP"
+    if "first-year-engg-cap" in path:
+        return "first_year_btech_cap","First-year B.Tech","CAP"
+    if "fy-engineering-fees-structure-(a-cap)" in path:
+        return "first_year_btech_acap","First-year B.Tech","A-CAP"
+    if "first-year-mca-cap" in path:
+        return "first_year_mca_cap","First-year MCA","CAP"
+    if "mca-acap" in path:
+        return "mca_acap","MCA","A-CAP"
+    if "mtech-acap" in path:
+        return "mtech_acap","M.Tech","A-CAP"
+    if "first-year-mtech-cap" in path:
+        return "mtech_cap","M.Tech","CAP"
+    return None
+
+def _fee_separate_admission_route(url):
+    path=urlsplit(str(url or "")).path.casefold()
+    if "first-year-il" in path:
+        return "Institute-Level"
+    if "first-year-nri" in path:
+        return "NRI"
+    if "first-year-ciwgc-oci-pio-fns" in path:
+        return "CIWGC/OCI/PIO/FNS"
+    if "first-year-saarc" in path:
+        return "SAARC"
+    return None
+
+def _fee_category_rows(text,kind):
+    if kind in {"first_year_btech_cap","first_year_mca_cap"}:
+        header=next(
+            (line for line in text.splitlines()
+             if "fees head" in line.casefold() and "|" in line and "open" in line.casefold()),
+            "",
+        )
+        cells=[cell.strip() for cell in header.split("|")]
+        try:
+            labels=cells[next(i for i,cell in enumerate(cells) if "fees head" in cell.casefold())+1:]
+        except StopIteration:
+            return []
+    elif kind=="direct_second_year_btech_cap":
+        labels=[
+            "OPEN",
+            "SC/ST",
+            "DT-VJ/NT/SBC with valid NCL (annual income below Rs. 8 lakh)",
+            "OBC/EWS/EBC/SEBC with valid certificates (annual income below Rs. 8 lakh)",
+            "Girls EBC/OBC/EWS/SEBC (annual income below Rs. 8 lakh)",
+            "OPEN (OMS), outside Maharashtra State",
+        ]
+    elif kind=="first_year_btech_acap":
+        labels=[
+            "OPEN",
+            "OPEN (OMS), outside Maharashtra State",
+            "SC/ST (annual income below Rs. 2.5 lakh)",
+        ]
+    elif kind in {"mtech_acap","mca_acap"}:
+        labels=[
+            "OPEN",
+            "SC/ST (annual income below Rs. 2.5 lakh)",
+            "OPEN (OMS), outside Maharashtra State",
+        ]
+    else:
+        return []
+
+    marker=re.search(
+        r"Total\s*Fees\s*Payable\s*at\s*the\s*Time\s*of\s*Admission",
+        text,
+        re.I,
+    )
+    if not marker and kind=="first_year_btech_acap":
+        marker=re.search(r"Total\s*Fees\s*Payable\s*at\s*the",text,re.I)
+    if not marker:
+        return []
+    values=[]
+    for line in text[marker.end():].splitlines()[:12]:
+        values.extend(
+            int(value.replace(",",""))
+            for value in re.findall(r"(?<![A-Za-z])\d[\d,]*(?![A-Za-z])",line)
+        )
+        if len(values)>=len(labels):
+            break
+    if len(labels)!=len(values) or not labels:
+        return []
+    return list(zip(labels,values))
+
+def _format_category_wise_fee_answer(question,evidence=()):
+    """Build category tables from the currently indexed official fee schedules."""
+    try:
+        stored=collection.get(
+            where={"category":"Tuition and fees"},
+            include=["documents","metadatas"],
+        )
+    except Exception as exc:
+        _note_failure("Category-wise fee schedule lookup",exc)
+        stored={}
+
+    grouped={}
+    separate_routes={}
+
+    def chunk_order(row):
+        try: return int(row[0])
+        except (TypeError,ValueError): return 0
+
+    for text,metadata in zip(
+        stored.get("documents",[]) or [],
+        stored.get("metadatas",[]) or [],
+    ):
+        url=str(metadata.get("url") or "")
+        kind_info=_fee_category_schedule_kind(url)
+        host=(urlsplit(url).hostname or "").casefold()
+        if host.removeprefix("www.")!="pccoepune.com":
+            continue
+        key=metadata.get("source_key") or url
+        if kind_info:
+            group=grouped.setdefault(key,{"kind_info":kind_info,"metadata":metadata,"chunks":[]})
+            group["chunks"].append((metadata.get("chunk",0),text,metadata))
+        else:
+            route=_fee_separate_admission_route(url)
+            if route:
+                group=separate_routes.setdefault(key,{"route":route,"metadata":metadata,"chunks":[]})
+                group["chunks"].append((metadata.get("chunk",0),text,metadata))
+
+    live_keys=set()
+    for hit in evidence:
+        metadata=hit.get("metadata",{})
+        url=str(metadata.get("url") or "")
+        kind_info=_fee_category_schedule_kind(url)
+        host=(urlsplit(url).hostname or "").casefold()
+        if (
+            not kind_info
+            or host.removeprefix("www.")!="pccoepune.com"
+            or not hit.get("volatile")
+        ):
+            continue
+        key=metadata.get("source_key") or url
+        group=grouped.setdefault(key,{"kind_info":kind_info,"metadata":metadata,"chunks":[]})
+        if key not in live_keys:
+            group["chunks"]=[]
+            group["metadata"]=metadata
+            live_keys.add(key)
+        group["chunks"].append((metadata.get("chunk",0),hit.get("text",""),metadata))
+
+    schedules=[]
+    for key,group in grouped.items():
+        chunks=sorted(group["chunks"],key=chunk_order)
+        text="\n".join(chunk for _,chunk,_ in chunks if chunk)
+        metadata=group["metadata"]
+        year=extract_academic_year(
+            " ".join((key,str(metadata.get("academic_year") or ""),text[:1600]))
+        )
+        schedules.append({
+            "key":key,
+            "kind_info":group["kind_info"],
+            "metadata":metadata,
+            "text":text,
+            "year":year,
+            "rows":_fee_category_rows(text,group["kind_info"][0]),
+        })
+
+    requested_year=extract_academic_year(question)
+    separate_route_docs=[]
+    for key,group in separate_routes.items():
+        chunks=sorted(group["chunks"],key=chunk_order)
+        text="\n".join(chunk for _,chunk,_ in chunks if chunk)
+        metadata=group["metadata"]
+        year=extract_academic_year(
+            " ".join((key,str(metadata.get("academic_year") or ""),text[:1600]))
+        )
+        separate_route_docs.append({
+            "key":key,
+            "route":group["route"],
+            "metadata":metadata,
+            "text":text,
+            "year":year,
+        })
+    if requested_year:
+        schedules=[item for item in schedules if item["year"]==requested_year]
+        separate_route_docs=[item for item in separate_route_docs if item["year"]==requested_year]
+    else:
+        available_years=[item["year"] for item in schedules if item["year"]]
+        if available_years:
+            newest=max(available_years,key=lambda value:int(value[:4]))
+            schedules=[item for item in schedules if item["year"]==newest]
+            separate_route_docs=[item for item in separate_route_docs if item["year"]==newest]
+    if not schedules:
+        return None
+
+    intent=analyze_query(question)
+    requested_program=intent.get("program")
+    if requested_program:
+        schedules=[
+            item for item in schedules
+            if item["kind_info"][1].replace("First-year ","")==requested_program
+            or (requested_program=="B.Tech" and item["kind_info"][1]=="Direct-entry B.Tech")
+        ]
+    route=None
+    if re.search(r"\b(?:a\s*-\s*cap|acap)\b",question,re.I):
+        route="A-CAP"
+    elif re.search(r"\bcap(?:\s+round)?\b",question,re.I):
+        route="CAP"
+    if route:
+        schedules=[item for item in schedules if item["kind_info"][2]==route]
+    if requested_program or route:
+        separate_route_docs=[]
+
+    order={
+        "first_year_btech_cap":0,
+        "direct_second_year_btech_cap":1,
+        "first_year_btech_acap":2,
+        "mtech_acap":3,
+        "mtech_cap":4,
+        "first_year_mca_cap":5,
+        "mca_acap":6,
+    }
+    schedules.sort(key=lambda item:order[item["kind_info"][0]])
+    tables=[item for item in schedules if item["rows"]]
+    unreadable_mtech_cap=[
+        item for item in schedules
+        if item["kind_info"][0]=="mtech_cap" and not item["rows"]
+    ]
+    if not tables and not unreadable_mtech_cap:
+        return None
+
+    used=[]
+    for item in tables+unreadable_mtech_cap:
+        used.append({
+            "text":item["text"],
+            "metadata":item["metadata"],
+            "score":1.0,
+            "rank_score":1.0,
+        })
+    for item in separate_route_docs:
+        used.append({
+            "text":item["text"],
+            "metadata":item["metadata"],
+            "score":1.0,
+            "rank_score":1.0,
+        })
+    references=source_references(used,max_sources=12)
+    ref_by_url={}
+    for source in references:
+        key=_citation_key(source["url"].split("#page=")[0])[:3]
+        ref_by_url.setdefault(key,source["id"])
+
+    display_year=(tables or unreadable_mtech_cap)[0]["year"]
+    if display_year:
+        start,end=display_year.split("-",1)
+        display_year=f"{start}-{end[-2:]}"
+    else:
+        display_year="the listed academic year"
+    out=[f"PCCOE category-wise fees ({display_year})"]
+    if tables:
+        out.append(
+            "Amounts below are the schedules’ “Total Fees Payable at the Time of Admission” "
+            "for the stated program and route; they are not a single college-wide fee."
+        )
+    for item in tables:
+        _,program,admission_route=item["kind_info"]
+        citation=ref_by_url.get(_citation_key(item["metadata"].get("url",""))[:3],"")
+        out.append(f"\n### {program} — {admission_route} {citation}".rstrip())
+        out.append("| Admission/payment category | Payable at admission |")
+        out.append("|---|---:|")
+        out.extend(f"| {label} | ₹{amount:,} |" for label,amount in item["rows"])
+
+    if unreadable_mtech_cap:
+        item=unreadable_mtech_cap[0]
+        citation=ref_by_url.get(_citation_key(item["metadata"].get("url",""))[:3],"")
+        out.append(
+            f"\nM.Tech — CAP: the indexed official PDF text is not legible enough to verify "
+            f"its category totals, so I have not guessed them. {citation}".rstrip()
+        )
+    if separate_route_docs:
+        route_labels=[]
+        for item in separate_route_docs:
+            citation=ref_by_url.get(_citation_key(item["metadata"].get("url",""))[:3],"")
+            route_labels.append(f"{item['route']} {citation}".rstrip())
+        out.append(
+            "\nSeparate admission routes, not included in the domestic CAP/A-CAP tables: "
+            +", ".join(route_labels)
+            +". Each has its own fee schedule."
+        )
+    caution_sources=[
+        item for item in tables
+        if re.search(r"caution\s+money\s+deposit\s+of\s+rs\.?\s*25,?000",item["text"],re.I)
+    ]
+    if caution_sources:
+        item=caution_sources[0]
+        citation=ref_by_url.get(_citation_key(item["metadata"].get("url",""))[:3],"")
+        out.append(f"\nA ₹25,000 caution-money deposit is listed separately from these totals. {citation}".rstrip())
+    exam_sources=[
+        item for item in tables
+        if re.search(r"examination\s+fees?.{0,100}(?:applicable|extra|separately)",item["text"],re.I|re.S)
+    ]
+    if exam_sources:
+        item=exam_sources[0]
+        citation=ref_by_url.get(_citation_key(item["metadata"].get("url",""))[:3],"")
+        out.append(f"Examination fees are charged separately as per the applicable norms. {citation}".rstrip())
+    scholarship_sources=[
+        item for item in tables
+        if re.search(r"fees\s+to\s+be\s+reimbursed|scholarship",item["text"],re.I)
+    ]
+    if scholarship_sources:
+        refs=" ".join(
+            dict.fromkeys(
+                ref_by_url.get(_citation_key(item["metadata"].get("url",""))[:3],"")
+                for item in scholarship_sources
+            )
+        )
+        out.append(
+            "\nAsterisked/reimbursable fee components depend on the applicable government "
+            f"scholarship or freeship and the student’s application; check the cited schedule’s notes. {refs}".rstrip()
+        )
+    return "\n".join(out),used
+
 def _format_fee_answer(question,evidence):
     """Extract approved annual fees and label any later FRA figure as proposed."""
     if not re.search(r"\b(fees?|tuition|cost|charges?)\b",question,re.I): return None
@@ -3087,7 +3405,28 @@ def answer(question,history=None):
     clubs_result=_format_clubs_answer(effective_question,hits)
     fee_type=detect_fee_subtopic(question) or detect_fee_subtopic(effective_question)
     fee_result=None
-    if fee_type in {"hostel","mess","hostel_and_mess"}:
+    category_wise_fee_query=is_fee_category_breakdown_query(effective_question)
+    if category_wise_fee_query:
+        fee_result=_format_category_wise_fee_answer(effective_question,hits)
+        if fee_result is None:
+            year=extract_academic_year(effective_question)
+            period=f" for {year}" if year else ""
+            message=(
+                f"I couldn’t verify an indexed official PCCOE category-wise fee schedule{period}. "
+                "I’m not substituting unrelated fee snippets or another program’s amounts."
+            )
+            return {
+                "answer":_translate_grounded_answer(question,message),
+                "sources":[],
+                "confidence":round(
+                    max((hit.get("rank_score",hit.get("score",0)) for hit in hits),default=0),
+                    3,
+                ),
+                "fallback":True,
+                "generation":"insufficient-category-fee-evidence",
+                "last_checked":datetime.now(timezone.utc).isoformat(),
+            }
+    elif fee_type in {"hostel","mess","hostel_and_mess"}:
         fee_query="PCCOE Hostel and Mess Fee For AY official Hostel Fee Mess Fee Total Boys Girls"
         fee_hits=search(fee_query,limit=40)
         fee_hits=[h for h in fee_hits if re.search(r"hostel.{0,30}mess|mess.{0,30}hostel",h["text"],re.I)]
@@ -3145,6 +3484,22 @@ def answer(question,history=None):
     policy_query=analyze_query(effective_question).get("topic")=="academic_policy"
     hits=filtered_hits
     confidence=max((hit.get("rank_score",hit.get("score",0)) for hit in hits),default=0)
+    if category_wise_fee_query and fee_result:
+        generated,source_list,generation=_compose_grounded_answer(
+            answer_question,
+            fee_result[1],
+            history,
+            fee_result[0],
+            max_sources=12,
+        )
+        return {
+            "answer":generated,
+            "sources":source_list,
+            "confidence":round(confidence,3),
+            "fallback":generation!="model",
+            "generation":generation,
+            "last_checked":datetime.now(timezone.utc).isoformat(),
+        }
     attendance_query=bool(re.search(r"\battend(?:ance|ence)\b",effective_question,re.I))
     if not hits and analyze_query(effective_question).get("topic"):
         live=None if attendance_query else _live_web_answer(answer_question,history)
@@ -3369,7 +3724,13 @@ def answer(question,history=None):
         generated,source_list,generation=_compose_grounded_answer(answer_question,placement_result[1],history,placement_result[0])
         return {"answer":generated,"sources":source_list,"confidence":round(confidence,3),"fallback":generation!="model","generation":generation,"last_checked":datetime.now(timezone.utc).isoformat()}
     if fee_result:
-        generated,source_list,generation=_compose_grounded_answer(answer_question,fee_result[1],history,fee_result[0],max_sources=3)
+        generated,source_list,generation=_compose_grounded_answer(
+            answer_question,
+            fee_result[1],
+            history,
+            fee_result[0],
+            max_sources=12 if category_wise_fee_query else 3,
+        )
         return {"answer":generated,"sources":source_list,"confidence":round(confidence,3),"fallback":generation!="model","generation":generation,"last_checked":datetime.now(timezone.utc).isoformat()}
     if fee_type and fee_type not in {"generic_fee"}:
         live=_live_web_answer(answer_question,history)

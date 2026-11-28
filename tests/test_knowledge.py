@@ -14,13 +14,13 @@ from fastapi import BackgroundTasks
 from pypdf import PdfWriter
 
 from app.store import _chunks, _terms
-from app.main import _admission_process_chunks, _compact_evidence, _compose_grounded_answer, _coverage_metadatas, _filter_grounded_evidence, _format_attendance_answer, _format_clubs_answer, _format_faculty_answer, _format_fee_answer, _format_hod_contact_answer, _format_placement_answer, _format_placement_recruiters_answer, _format_program_offerings_answer, _format_syllabus_answer, _indexed_metadatas, _is_academic_calendar_query, _is_exam_pattern_query, _is_exam_timetable_query, _is_source_location_query, _queue_source_refreshes, _refresh_official_academic_calendars, _refresh_official_exam_timetables, _schedule_answer, _source_location_answer, _syllabus_course_rows, _timetable_semester_code, _timetable_url_matches, _translate_grounded_answer, answer, generate, generate_extractively, scraper_stop, scraper_sync, source_references
+from app.main import _admission_process_chunks, _compact_evidence, _compose_grounded_answer, _coverage_metadatas, _filter_grounded_evidence, _format_attendance_answer, _format_category_wise_fee_answer, _format_clubs_answer, _format_faculty_answer, _format_fee_answer, _format_hod_contact_answer, _format_placement_answer, _format_placement_recruiters_answer, _format_program_offerings_answer, _format_syllabus_answer, _indexed_metadatas, _is_academic_calendar_query, _is_exam_pattern_query, _is_exam_timetable_query, _is_source_location_query, _queue_source_refreshes, _refresh_official_academic_calendars, _refresh_official_exam_timetables, _schedule_answer, _source_location_answer, _syllabus_course_rows, _timetable_semester_code, _timetable_url_matches, _translate_grounded_answer, answer, generate, generate_extractively, scraper_stop, scraper_sync, source_references
 from app.ingest import extract
 from app.crawler import _crawlable_url, _public_host, _retryable_urls, _prioritize_unseen_seeds, _retry_unindexed_faculty_rosters, _seed_urls, _xml_payload_text, add_sitemap, extract_html, load_robots, needs_startup_crawl, request_stop
 from app.agent import PCCOEKnowledgeAgent, _looks_multilingual, _model_query_plan, _needs_model_query_plan, _preserve_query_constraints
 from app.config import settings
 from app.taxonomy import classify_category, infer_department, extract_academic_year, resolve_department
-from app.query_understanding import clarify_if_underspecified, detect_fee_subtopic, scope_clarification_followup, analyze_query, syllabus_course_terms, wants_comprehensive_answer
+from app.query_understanding import clarify_if_underspecified, detect_fee_subtopic, is_fee_category_breakdown_query, scope_clarification_followup, analyze_query, syllabus_course_terms, wants_comprehensive_answer
 from app.conversations import ConversationStore
 
 
@@ -2305,6 +2305,70 @@ BET25MDxx MDM MDM3 3 _ _ 3 3 _ _ 1 20 20 60 _ _ _ 100"""
         self.assertEqual(detect_fee_subtopic("tuition fee for engineering"),"tuition")
         self.assertEqual(detect_fee_subtopic("fees"),"generic_fee")
         self.assertIsNone(clarify_if_underspecified("fees"))
+        question="tell me category wise fees for pccoe"
+        self.assertTrue(is_fee_category_breakdown_query(question))
+        self.assertIn("complete_list",analyze_query(question)["requested_information"])
+        self.assertTrue(wants_comprehensive_answer(question))
+
+    def test_category_wise_fee_answer_keeps_programs_and_routes_separate(self):
+        schedules=[
+            (
+                "https://www.pccoepune.com/pdf/fee-structure-2026-27/First-Year-ENGG-CAP-AY-2026-27.pdf",
+                "First-year B.Tech CAP",
+                "Sr.No | Fees Head | OPEN | SC/ST | DT-VJ/NTB/SCBC with Valid NCL (Annual Income below 8.0 Lakh) | OBC/EWS/EBC/SEBC with Valid Certificates (Annual Income below 8.0 Lakh) | TFWS | JK-Migrant/N UET | PMSSS | GIRLS (Annual Income below 8.0 Lakh) | OPEN (OMS) (Outside Maharashtra State Student)\nTotal Fees Payable at the Time of Admission | 194746 | 1746 | 26913 | 110830 | 26913 | 26246 | 2246 | 26913 | 195246",
+            ),
+            (
+                "https://www.pccoepune.com/pdf/fee-structure-2026-27/Direct-Second-Year-ENGG-CAP-AY-2026-27.pdf",
+                "Direct Second Year Engineering CAP",
+                "Total Fees PayableattheTime\nofAdmission\n177499\n1499\n24455\n100977\n24455\n177999",
+            ),
+            (
+                "https://www.pccoepune.com/pdf/fee-structure-2026-27/FY-Engineering-Fees-Structure-(A-CAP)-AY-2026-27.pdf",
+                "First-year B.Tech A-CAP",
+                "Total Fees Payable at the 194746 195246 1746\nTime of Admission (Rs.)",
+            ),
+            (
+                "https://www.pccoepune.com/pdf/fee-structure-2026-27/First-Year-MCA-CAP-AY-2026-27.pdf",
+                "First-year MCA CAP",
+                "Sr.No | Fees Head | OPEN | SC/ST | DT-VI/NT/SBC/SEBC with Valid NCL (Annual Income below 8.0 Lakh) | OBC/EWS/EBC/SEBC with Valid Certificates (Annual Income below 8.0 Lakh) | TFWS | GIRLS EBC/EWS/SEBC (Annual Income below 8.0 Lakh) | OPEN (OMS) (Outside Maharashtra State Student)\nTotal Fees Payable at the Time of Admission | 125779 | 1279 | 71649 | 17518 | 17518 | 17518 | 126779",
+            ),
+        ]
+        documents=[]
+        metadatas=[]
+        for url,title,text in schedules:
+            documents.append(text)
+            metadatas.append({
+                "title":title,
+                "url":url,
+                "source_key":url,
+                "category":"Tuition and fees",
+                "type":"PDF",
+                "page":1,
+                "chunk":0,
+            })
+        stored={"documents":documents,"metadatas":metadatas}
+        with patch("app.main.collection.get",return_value=stored):
+            formatted=_format_category_wise_fee_answer("tell me category wise fees for pccoe")
+            mca_only=_format_category_wise_fee_answer("MCA category wise fees for pccoe")
+        self.assertIsNotNone(formatted)
+        self.assertIn("First-year B.Tech — CAP",formatted[0])
+        self.assertIn("DT-VJ/NT/SBC with valid NCL (annual income below Rs. 8 lakh) | ₹24,455",formatted[0])
+        self.assertIn("OBC/EWS/EBC/SEBC with valid certificates (annual income below Rs. 8 lakh) | ₹100,977",formatted[0])
+        self.assertIn("First-year B.Tech — A-CAP",formatted[0])
+        self.assertIn("MCA — CAP",formatted[0])
+        self.assertIsNotNone(mca_only)
+        self.assertIn("MCA — CAP",mca_only[0])
+        self.assertNotIn("B.Tech",mca_only[0])
+
+        with patch("app.main.collection.get",return_value=stored), \
+             patch("app.main.knowledge_agent.retrieve",return_value=[]), \
+             patch("app.main._refresh_retrieved_sources"):
+            result=answer("tell me category wise fees for pccoe")
+        self.assertIn("PCCOE category-wise fees (2026-27)",result["answer"])
+        self.assertIn("First-year B.Tech — CAP",result["answer"])
+        self.assertIn("MCA — CAP",result["answer"])
+        self.assertNotIn("Here is the relevant information I could extract",result["answer"])
+        self.assertEqual(len(result["sources"]),4)
 
     def test_missing_department_does_not_prevent_broad_official_search(self):
         self.assertIsNone(clarify_if_underspecified("Who is the HOD?"))

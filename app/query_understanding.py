@@ -119,6 +119,18 @@ def detect_fee_subtopic(question: str):
     if _FEE_WORDS.search(value): return "generic_fee"
     return None
 
+def is_fee_category_breakdown_query(question: str):
+    """Identify fee questions that ask for amounts grouped by admission category."""
+    return bool(
+        detect_fee_subtopic(question)
+        and re.search(
+            r"\bcategory[-\s]?wise\b|\bfee[s]?\s+by\s+categor(?:y|ies)\b|"
+            r"\badmission categor(?:y|ies)\b|\ball categor(?:y|ies)\b",
+            question or "",
+            re.I,
+        )
+    )
+
 def analyze_query(question: str):
     """Produce an auditable query plan; it never supplies factual answers."""
     department=resolve_department(question)
@@ -136,7 +148,10 @@ def analyze_query(question: str):
         elif re.search(r"\b(exam|examination|assessment|pattern)\b",question,re.I): topic="exams"
         elif re.search(r"\b(clubs?|chapters?|societies|student organizations?)\b",question,re.I): topic="activities"
     requested=[]
-    if fee_related: requested=["amount","fee_breakdown"]
+    if fee_related:
+        requested=["amount","fee_breakdown"]
+        if is_fee_category_breakdown_query(question):
+            requested.append("complete_list")
     elif re.search(r"\b(list|all|every|who are|names)\b",question,re.I) or topic=="programs" or _is_enumerative_query(question): requested=["complete_list"]
     elif topic: requested=["direct_answer"]
     program=_program_label(question)
@@ -167,7 +182,9 @@ def wants_comprehensive_answer(question: str):
         r"what are (?:all|the) .{0,40} details?)\b",
         question or "",
         re.I,
-    ) or _is_enumerative_query(question or "") or _is_program_offerings_query(question or ""))
+    ) or _is_enumerative_query(question or "")
+        or _is_program_offerings_query(question or "")
+        or is_fee_category_breakdown_query(question or ""))
 
 def syllabus_course_terms(question: str):
     """Return the named course phrase, excluding degree and department scope."""
