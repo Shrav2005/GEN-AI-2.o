@@ -14,7 +14,7 @@ from fastapi import BackgroundTasks
 from pypdf import PdfWriter
 
 from app.store import _chunks, _terms
-from app.main import _admission_process_chunks, _compact_evidence, _compose_grounded_answer, _coverage_metadatas, _filter_grounded_evidence, _format_attendance_answer, _format_category_wise_fee_answer, _format_clubs_answer, _format_faculty_answer, _format_named_faculty_profile_answer, _format_fee_answer, _format_hod_contact_answer, _format_placement_answer, _format_placement_recruiters_answer, _format_program_offerings_answer, _format_syllabus_answer, _indexed_metadatas, _is_academic_calendar_query, _is_exam_pattern_query, _is_exam_timetable_query, _is_source_location_query, _queue_source_refreshes, _refresh_official_academic_calendars, _refresh_official_exam_timetables, _schedule_answer, _source_location_answer, _syllabus_course_rows, _timetable_semester_code, _timetable_url_matches, _translate_grounded_answer, answer, generate, generate_extractively, scraper_stop, scraper_sync, source_references
+from app.main import _admission_process_chunks, _compact_evidence, _compose_grounded_answer, _conversation_context, _coverage_metadatas, _filter_grounded_evidence, _format_attendance_answer, _format_category_wise_fee_answer, _format_clubs_answer, _format_faculty_answer, _format_named_faculty_profile_answer, _format_fee_answer, _format_hod_contact_answer, _format_placement_answer, _format_placement_recruiters_answer, _format_program_offerings_answer, _format_syllabus_answer, _indexed_metadatas, _is_academic_calendar_query, _is_exam_pattern_query, _is_exam_timetable_query, _is_source_location_query, _queue_source_refreshes, _refresh_official_academic_calendars, _refresh_official_exam_timetables, _schedule_answer, _source_location_answer, _syllabus_course_rows, _timetable_semester_code, _timetable_url_matches, _translate_grounded_answer, answer, generate, generate_extractively, scraper_stop, scraper_sync, source_references
 from app.ingest import extract
 from app.crawler import _crawlable_url, _public_host, _retryable_urls, _prioritize_unseen_seeds, _retry_unindexed_faculty_rosters, _seed_urls, _xml_payload_text, add_sitemap, extract_html, load_robots, needs_startup_crawl, request_stop
 from app.agent import PCCOEKnowledgeAgent, _looks_multilingual, _model_query_plan, _needs_model_query_plan, _preserve_query_constraints
@@ -1491,12 +1491,24 @@ class KnowledgePipelineTests(unittest.TestCase):
             def raise_for_status(self): pass
             def json(self): return {"response":"Students can request registration verification [1]."}
         references=[{"id":"[1]","url":"https://www.pccoepune.com/student-records","title":"Student Records"}]
+        history=[
+            {"role":"user","content":"Who is Rahul Pitale?"},
+            {
+                "role":"assistant",
+                "content":"Rahul is listed as an Assistant Professor.",
+                "sources":[{"title":"Computer Engineering Faculty Profile","url":"https://computer.pccoepune.com/faculty-profile"}],
+            },
+        ]
         with patch.object(settings,"llm_provider","ollama"), \
              patch("httpx.post",return_value=FakeResponse()) as request:
-            generate("How do I obtain proof of enrollment?",[hit],references=references)
+            generate("How do I obtain proof of enrollment?",[hit],history=history,references=references)
         prompt=request.call_args.kwargs["json"]["prompt"]
         self.assertIn(hit["text"],prompt)
         self.assertNotIn(hint,prompt)
+        self.assertIn("Treat the chat as one continuous conversation",prompt)
+        self.assertIn("Who is Rahul Pitale?",prompt)
+        self.assertIn("https://computer.pccoepune.com/faculty-profile",prompt)
+        self.assertEqual(request.call_args.kwargs["json"]["options"]["num_ctx"],16384)
 
     def test_extractive_fallback_returns_only_cited_sources(self):
         relevant={
@@ -2383,7 +2395,10 @@ BET25MDxx MDM MDM3 3 _ _ 3 3 _ _ 1 20 20 60 _ _ _ 100"""
             session=store.create()
             store.append_turn(session,"Who is the Mechanical HOD?",{"answer":"Dr. Example","sources":[{"title":"Roster","url":"https://example.org"}],"fallback":False,"generation":"model"})
             reopened=ConversationStore(directory)
-            self.assertEqual(reopened.history(session),[{"role":"user","content":"Who is the Mechanical HOD?"},{"role":"assistant","content":"Dr. Example"}])
+            self.assertEqual(reopened.history(session),[
+                {"role":"user","content":"Who is the Mechanical HOD?"},
+                {"role":"assistant","content":"Dr. Example","sources":[{"title":"Roster","url":"https://example.org"}]},
+            ])
             self.assertEqual(reopened.messages(session)[-1]["sources"][0]["title"],"Roster")
             self.assertEqual(reopened.messages(session)[-1]["generation"],"model")
 
@@ -2399,18 +2414,65 @@ BET25MDxx MDM MDM3 3 _ _ 3 3 _ _ 1 20 20 60 _ _ _ 100"""
             store.append_turn(session,"A general question",{"answer":"A general answer","sources":[],"fallback":False,"generation":"general-model"})
             self.assertEqual(store.messages(session)[-1]["generation"],"general-model")
 
-    def test_conversation_context_keeps_last_twelve_question_answer_pairs(self):
+    def test_conversation_context_keeps_last_sixty_question_answer_pairs(self):
         data_dir=Path(__file__).resolve().parents[1]/"data"
         data_dir.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=data_dir) as directory:
             store=ConversationStore(directory)
             session=store.create()
-            for index in range(15):
+            for index in range(65):
                 store.append_turn(session,f"Question {index}",{"answer":f"Answer {index}","sources":[],"fallback":False})
             history=store.history(session)
-        self.assertEqual(len(history),24)
-        self.assertEqual(history[0]["content"],"Question 3")
-        self.assertEqual(history[-1]["content"],"Answer 14")
+        self.assertEqual(len(history),120)
+        self.assertEqual(history[0]["content"],"Question 5")
+        self.assertEqual(history[-1]["content"],"Answer 64")
+
+    def test_conversation_context_includes_older_turns_and_cited_page_links(self):
+        history=[
+            {"role":"user","content":f"Question {index}"}
+            for index in range(30)
+        ]
+        history.extend([
+            {
+                "role":"assistant",
+                "content":"Rahul is listed as an Assistant Professor.",
+                "sources":[{"title":"Faculty profile","url":"https://computer.pccoepune.com/faculty-profile"}],
+            }
+        ])
+        context=_conversation_context(history)
+        self.assertIn("Question 0",context)
+        self.assertIn("Question 29",context)
+        self.assertIn("Faculty profile",context)
+        self.assertIn("https://computer.pccoepune.com/faculty-profile",context)
+
+    def test_short_followup_inherits_the_previous_topic(self):
+        history=[
+            {"role":"user","content":"What are Computer Engineering placements?"},
+            {"role":"assistant","content":"The department reports recent placement results."},
+        ]
+        with patch("app.main.knowledge_agent.retrieve",return_value=[]) as retrieve, \
+             patch("app.main._live_web_answer",return_value=None):
+            answer("Tell me more",history)
+        self.assertIn(
+            "What are Computer Engineering placements?\nFollow-up: Tell me more",
+            retrieve.call_args.args[0],
+        )
+
+    def test_pronoun_followup_reuses_person_and_cited_profile_link(self):
+        profile={"title":"Computer Engineering Faculty Profile","url":"https://computer.pccoepune.com/faculty-profile"}
+        history=[
+            {"role":"user","content":"Who is Rahul Pitale?"},
+            {"role":"assistant","content":"Rahul is listed as an Assistant Professor.","sources":[profile]},
+        ]
+        with patch("app.main.knowledge_agent.retrieve",return_value=[]) as retrieve, \
+             patch("app.main.search",return_value=[]), \
+             patch("app.main._live_web_answer",return_value=None):
+            answer("his personal page link",history)
+        self.assertIn(
+            "Who is Rahul Pitale?\nFollow-up: his personal page link",
+            retrieve.call_args.args[0],
+        )
+        self.assertIn(profile["url"],retrieve.call_args.kwargs["conversation_context"])
     def test_chunks_preserve_table_rows_and_stay_bounded(self):
         text="Detailed Syllabus\nUnit I | Distributed Systems | 07 hours\n" + ("A course outcome about distributed systems. " * 80)
         chunks=_chunks(text,size=320,overlap=40)

@@ -143,7 +143,8 @@ def _needs_model_query_plan(question, history=None):
     if _looks_multilingual(question):
         return True
     if history and re.search(
-        r"\b(?:it|they|them|that|those|these|there|same|instead|what about|how about|"
+        r"\b(?:it|they|them|that|those|these|there|his|her|hers|him|their|its|same|instead|"
+        r"what about|how about|tell me more|more details|explain|elaborate|expand|"
         r"the first|the second|the other|not that)\b",
         question,
         re.I,
@@ -204,8 +205,8 @@ def _request_model_query_plan(question, conversation_context=""):
     provider=settings.active_llm_provider()
     empty_plan=((),None,False)
     if provider not in {"gemini","groq","ollama"}: return empty_plan
-    context=conversation_context[-18000:].strip()
-    conversation=("Recent conversation, oldest to newest (use it only to resolve references and user intent; previous assistant answers are not evidence):\n"
+    context=conversation_context[-48000:].strip()
+    conversation=("Conversation history, oldest to newest. Use it to keep the same thread, resolve references, follow corrections, and remember the user's stated preferences. Do not make the user repeat details already provided. Earlier assistant claims are context, not evidence for PCCOE facts; verify those against retrieved official sources:\n"
                   +context+"\n\n") if context else ""
     prompt=("You are the reasoning and search-planning step for a PCCOE-only assistant. Understand what the user means from the latest question and recent conversation. "
             "Decide whether to search now or ask one concise follow-up. Ask only when a missing detail would materially change the correct answer and cannot reasonably be determined from official PCCOE sources; do not ask for details that are unnecessary or that source research can resolve. "
@@ -235,7 +236,7 @@ def _request_model_query_plan(question, conversation_context=""):
                 response.raise_for_status()
                 raw=response.json()["choices"][0]["message"]["content"]
             else:
-                response=_retrying_post(settings.ollama_base_url+"/api/generate",json={"model":settings.ollama_model,"prompt":prompt,"stream":False,"format":"json","options":{"temperature":0}},timeout=14)
+                response=_retrying_post(settings.ollama_base_url+"/api/generate",json={"model":settings.ollama_model,"prompt":prompt,"stream":False,"format":"json","options":{"temperature":0,"num_ctx":16384}},timeout=14)
                 response.raise_for_status()
                 raw=response.json().get("response","")
             parsed=json.loads(raw)

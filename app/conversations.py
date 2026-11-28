@@ -6,7 +6,8 @@ from pathlib import Path
 from contextlib import contextmanager
 from .config import settings
 
-CONTEXT_MESSAGE_LIMIT=24
+CONTEXT_MESSAGE_LIMIT=120
+MESSAGE_RETENTION_LIMIT=300
 
 class ConversationStore:
     def __init__(self, path=None):
@@ -38,9 +39,16 @@ class ConversationStore:
     def exists(self,key):
         with self._db() as db: return db.execute("SELECT 1 FROM conversations WHERE session_id=?",(key,)).fetchone() is not None
     def history(self,key,limit=CONTEXT_MESSAGE_LIMIT):
-        with self._db() as db: rows=db.execute("SELECT role,content FROM messages WHERE session_id=? ORDER BY id DESC LIMIT ?",(key,limit)).fetchall()
-        return [dict(row) for row in reversed(rows)]
-    def messages(self,key,limit=100):
+        with self._db() as db: rows=db.execute("SELECT role,content,sources FROM messages WHERE session_id=? ORDER BY id DESC LIMIT ?",(key,limit)).fetchall()
+        history=[]
+        for row in reversed(rows):
+            message={"role":row["role"],"content":row["content"]}
+            sources=json.loads(row["sources"] or "[]")
+            if sources:
+                message["sources"]=sources
+            history.append(message)
+        return history
+    def messages(self,key,limit=MESSAGE_RETENTION_LIMIT):
         with self._db() as db: rows=db.execute("SELECT role,content,sources,fallback,generation FROM (SELECT * FROM messages WHERE session_id=? ORDER BY id DESC LIMIT ?) ORDER BY id",(key,limit)).fetchall()
         return [{"role":r["role"],"text":r["content"],"sources":json.loads(r["sources"]),"fallback":bool(r["fallback"]),"generation":r["generation"] or None} for r in rows]
     def append_turn(self,key,user,result):
@@ -48,6 +56,6 @@ class ConversationStore:
             with self._db() as db: db.execute("INSERT OR IGNORE INTO conversations(session_id) VALUES(?)",(key,))
         with self._db() as db:
             db.executemany("INSERT INTO messages(session_id,role,content,sources,fallback,generation) VALUES(?,?,?,?,?,?)",[(key,"user",user,"[]",0,""),(key,"assistant",result.get("answer",""),json.dumps(result.get("sources",[])),int(bool(result.get("fallback"))),result.get("generation","") or "")])
-            db.execute("DELETE FROM messages WHERE session_id=? AND id NOT IN (SELECT id FROM messages WHERE session_id=? ORDER BY id DESC LIMIT 100)",(key,key))
+            db.execute("DELETE FROM messages WHERE session_id=? AND id NOT IN (SELECT id FROM messages WHERE session_id=? ORDER BY id DESC LIMIT ?)",(key,key,MESSAGE_RETENTION_LIMIT))
 
 conversations=ConversationStore()

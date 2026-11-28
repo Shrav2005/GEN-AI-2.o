@@ -39,7 +39,7 @@ Use this document as the project brief when asking another model to help draft a
 - Python 3.11+ with FastAPI and Uvicorn (`app/main.py`).
 - API provides health, direct query, persistent chat, file ingestion, source inventory, scraper status/sync/history, coverage and statistics endpoints.
 - APScheduler enables periodic recrawling (default 24 hours; configurable or disabled).
-- Conversation messages are stored in SQLite (`app/conversations.py`), capped to a bounded recent history per session. The retrieval/answer flow receives recent conversation context to resolve follow-ups.
+- Conversation messages are stored in SQLite (`app/conversations.py`), retaining up to 300 messages per session. Retrieval and answer generation receive up to the latest 120 messages (60 exchanges), bounded to 48,000 characters; Ollama is asked to use a 16,384-token context. Cited source titles and links help resolve follow-ups but are not treated as factual evidence.
 
 ### Indexes
 
