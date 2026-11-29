@@ -10,7 +10,7 @@ from docx import Document
 from .store import add_document, collection, remove_source_id
 from .taxonomy import classify_category, infer_department, extract_academic_year
 from .config import settings
-from .document_parsing import format_table_rows
+from .document_parsing import format_table_rows, parse_cutoff_table_layout
 from datetime import datetime, timezone
 
 _rapid_ocr_engine=None
@@ -90,6 +90,24 @@ def _page_has_images(page):
         for item in xobjects.get_object().values()
     )
 
+def _file_metadata(filename,source_url,text,file_type,checked_at,**extra):
+    source_key=source_url or f"local://{filename}"
+    return {
+        "title":filename,
+        "url":source_url,
+        "source_key":source_key,
+        "source_id":source_key,
+        "category":classify_category(source_url,filename,text),
+        "department":infer_department(source_url,filename+" "+text),
+        "academic_year":extract_academic_year(source_url+" "+filename+" "+text),
+        "type":file_type,
+        "last_checked_at":checked_at,
+        "last_successful_sync_at":checked_at,
+        "fetched_at":checked_at,
+        "parsing_status":"parsed",
+        **extra,
+    }
+
 def _groq_ocr_pages(data,page_numbers,prompt):
     import pypdfium2 as pdfium
     from groq import Groq
@@ -132,7 +150,12 @@ def extract(filename: str, data: bytes, source_url: str = ""):
     ext=os.path.splitext(filename)[1].lower()
     if ext==".pdf":
         reader=PdfReader(BytesIO(data)); docs=[]; page_texts=[]
+        page_limit=max(1,int(settings.max_document_pages))
+        if len(reader.pages)>page_limit:
+            raise RuntimeError(f"PDF has {len(reader.pages)} pages; configured limit is {page_limit}")
         is_faculty_roster=bool(re.search(r"faculty[- _]?list|staff[- _]?list",filename+" "+source_url,re.I))
+        is_cutoff_document=bool(re.search(r"cut.?off|closing.?rank",filename+" "+source_url,re.I))
+        cutoff_schema=None
         for i,page in enumerate(reader.pages):
             try:
                 text=page.extract_text(extraction_mode="layout") or ""
@@ -150,8 +173,26 @@ def extract(filename: str, data: bytes, source_url: str = ""):
             if text.strip():
                 page_id=f"{source_url}::page:{i+1}" if source_url else f"local://{filename}::page:{i+1}"
                 checked_at=datetime.now(timezone.utc).isoformat()
-                docs.append((text,{"title":filename,"url":source_url,"source_key":source_url or f"local://{filename}","source_id":page_id,"page":i+1,"category":classify_category(source_url,filename,text),"department":infer_department(source_url,filename),"academic_year":extract_academic_year(source_url+" "+filename+" "+text),"type":"PDF","last_checked_at":checked_at,"last_successful_sync_at":checked_at}))
-        extracted_size=sum(len(text) for text,_ in docs)
+                metadata=_file_metadata(filename,source_url,text,"PDF",checked_at,source_id=page_id,page=i+1)
+                if is_cutoff_document or re.search(r"cut.?off|closing.?rank",text[:3000],re.I):
+                    structured,cutoff_schema=parse_cutoff_table_layout(
+                        text,
+                        schema=cutoff_schema,
+                        academic_year=metadata["academic_year"],
+                        page_number=i+1,
+                    )
+                    metadata["table_parse_status"]="parsed" if structured else "table_layout_unparsed"
+                    if structured:
+                        docs.append((
+                            structured,
+                            {
+                                **metadata,
+                                "source_id":page_id+"::cutoff-table",
+                                "extraction":"pypdf-layout-cutoff-table",
+                            },
+                        ))
+                docs.append((text,metadata))
+        extracted_size=sum(len(text) for text in page_texts)
         image_only_pages=[
             index for index,(page,text) in enumerate(zip(reader.pages,page_texts))
             if not text.strip() and _page_has_images(page)
@@ -180,7 +221,13 @@ def extract(filename: str, data: bytes, source_url: str = ""):
             pages_to_ocr=list(range(len(reader.pages))) if ocr_all_pages else image_only_pages
             if not pages_to_ocr:
                 raise RuntimeError(f"Scanned PDF has no pages available for OCR: {filename}")
+            ocr_page_limit=max(1,int(settings.max_ocr_pages))
+            if len(pages_to_ocr)>ocr_page_limit:
+                raise RuntimeError(
+                    f"OCR requires {len(pages_to_ocr)} pages; configured limit is {ocr_page_limit}"
+                )
             ocr_sections=[]
+            ocr_page_ranges=[]
             ocr_engines=set()
             gemini_disabled=False
             groq_disabled=False
@@ -267,6 +314,7 @@ def extract(filename: str, data: bytes, source_url: str = ""):
                     details="; ".join(provider_errors) or "no OCR engine returned text"
                     raise RuntimeError(f"OCR returned no text for {filename}, pages {page_range}: {details}")
                 ocr_sections.append(f"Pages {page_range}\n{ocr_text}")
+                ocr_page_ranges.append(page_range)
 
             ocr_text="\n\n".join(ocr_sections)
             if len(ocr_text)<80:
@@ -278,12 +326,32 @@ def extract(filename: str, data: bytes, source_url: str = ""):
             if is_faculty_roster:
                 ocr_text=re.sub(r"\b[A-Z]{5}\d{4}[A-Z]\b","[redacted PAN]",ocr_text,flags=re.I)
             checked_at=datetime.now(timezone.utc).isoformat()
-            source_id=(source_url or f"local://{filename}")+"::ocr"
-            ocr_doc=(ocr_text,{"title":filename,"url":source_url,"source_key":source_url or f"local://{filename}","source_id":source_id,"category":classify_category(source_url,filename,ocr_text),"department":infer_department(source_url,filename+" "+ocr_text),"academic_year":extract_academic_year(source_url+" "+filename+" "+ocr_text),"type":"PDF","last_checked_at":checked_at,"last_successful_sync_at":checked_at,"extraction":"+".join(sorted(ocr_engines))+"-ocr"})
+            page_numbers=[
+                int(number)
+                for page_range in ocr_page_ranges
+                for number in page_range.split("-")
+            ]
+            ocr_doc=(
+                ocr_text,
+                _file_metadata(
+                    filename,
+                    source_url,
+                    ocr_text,
+                    "PDF",
+                    checked_at,
+                    source_id=f"{source_url or 'local://'+filename}::ocr",
+                    page_start=min(page_numbers),
+                    page_end=max(page_numbers),
+                    page_ranges=",".join(ocr_page_ranges),
+                    extraction="+".join(sorted(ocr_engines))+"-ocr",
+                ),
+            )
             if is_faculty_roster or is_schedule:
                 docs=[ocr_doc]
             else:
                 docs.append(ocr_doc)
+        if not docs:
+            raise RuntimeError(f"No extractable text or OCR-readable page content in PDF: {filename}")
         return docs
     if ext==".docx":
         d=Document(BytesIO(data)); sections=[]; context=""
@@ -303,9 +371,18 @@ def extract(filename: str, data: bytes, source_url: str = ""):
                 table_text=format_table_rows(rows,context,header_row=0)
                 if table_text: sections.append(table_text)
         text="\n".join(sections)
+        if not text.strip():
+            raise RuntimeError(f"No searchable text was extracted from DOCX: {filename}")
+        checked_at=datetime.now(timezone.utc).isoformat()
+        return [(text,_file_metadata(filename,source_url,text,"DOCX",checked_at))]
     elif ext==".pptx":
         from pptx import Presentation
-        presentation=Presentation(BytesIO(data)); sections=[]
+        presentation=Presentation(BytesIO(data)); documents=[]
+        slide_limit=max(1,int(settings.max_document_pages))
+        if len(presentation.slides)>slide_limit:
+            raise RuntimeError(
+                f"Presentation has {len(presentation.slides)} slides; configured limit is {slide_limit}"
+            )
         for number,slide in enumerate(presentation.slides,1):
             parts=[]
             slide_title=next((shape.text.strip() for shape in slide.shapes
@@ -322,48 +399,116 @@ def extract(filename: str, data: bytes, source_url: str = ""):
                     rows=[[cell.text for cell in row.cells] for row in shape.table.rows]
                     table_text=format_table_rows(rows,slide_title,header_row=0)
                     if table_text: parts.append(table_text)
-            if parts: sections.append(f"Slide {number}:\n"+"\n".join(parts))
-        text="\n".join(sections)
+            if parts:
+                text=f"Slide {number}:\n"+"\n".join(parts)
+                checked_at=datetime.now(timezone.utc).isoformat()
+                documents.append((
+                    text,
+                    _file_metadata(
+                        filename,
+                        source_url,
+                        text,
+                        "PPTX",
+                        checked_at,
+                        source_id=f"{source_url or 'local://'+filename}::slide:{number}",
+                        slide=number,
+                    ),
+                ))
+        if not documents:
+            raise RuntimeError(f"No searchable text was extracted from PPTX: {filename}")
+        return documents
     elif ext==".xlsx":
         from openpyxl import load_workbook
-        workbook=load_workbook(BytesIO(data),read_only=True,data_only=True); sections=[]
-        for sheet in workbook.worksheets:
-            context=f"Sheet: {sheet.title}"
-            sections.append(context)
-            rows=[list(row) for row in sheet.iter_rows(values_only=True)]
-            nonempty_rows=[(index,row) for index,row in enumerate(rows) if any(value is not None and str(value).strip() for value in row)]
-            header_index=next(
-                (index for index,row in nonempty_rows[:8]
-                 if sum(bool(value is not None and str(value).strip()) for value in row)>=2
-                 and sum(bool(isinstance(value,str) and value.strip()) for value in row)>=2),
-                None,
-            )
-            if header_index is None:
-                table_text=format_table_rows(rows,context)
-                if table_text: sections.append(table_text)
-            else:
-                for index,row in nonempty_rows:
-                    if index<header_index:
-                        title=" | ".join(str(value).strip() for value in row if value is not None and str(value).strip())
-                        if title: sections.append(f"{context} | {title}")
-                table_text=format_table_rows(rows[header_index:],context,header_row=0)
-                if table_text: sections.append(table_text)
-        text="\n".join(sections)
+        workbook=load_workbook(BytesIO(data),read_only=True,data_only=True); documents=[]
+        row_limit=max(1,int(settings.max_document_rows))
+        cell_limit=max(1,int(settings.max_document_cells))
+        cells_read=0
+        try:
+            for sheet in workbook.worksheets:
+                context=f"Sheet: {sheet.title}"
+                rows=[]
+                for index,row in enumerate(sheet.iter_rows(values_only=True)):
+                    if index>=row_limit:
+                        raise RuntimeError(
+                            f"Spreadsheet sheet {sheet.title!r} exceeds the {row_limit}-row extraction limit"
+                        )
+                    values=list(row)
+                    cells_read+=len(values)
+                    if cells_read>cell_limit:
+                        raise RuntimeError(
+                            f"Spreadsheet exceeds the {cell_limit}-cell extraction limit"
+                        )
+                    rows.append(values)
+                nonempty_rows=[
+                    (index,row) for index,row in enumerate(rows)
+                    if any(value is not None and str(value).strip() for value in row)
+                ]
+                if not nonempty_rows:
+                    continue
+                sections=[context]
+                header_index=next(
+                    (index for index,row in nonempty_rows[:8]
+                     if sum(bool(value is not None and str(value).strip()) for value in row)>=2
+                     and sum(bool(isinstance(value,str) and value.strip()) for value in row)>=2),
+                    None,
+                )
+                if header_index is None:
+                    table_text=format_table_rows(rows,context)
+                    if table_text: sections.append(table_text)
+                else:
+                    for index,row in nonempty_rows:
+                        if index<header_index:
+                            title=" | ".join(str(value).strip() for value in row if value is not None and str(value).strip())
+                            if title: sections.append(f"{context} | {title}")
+                    table_text=format_table_rows(rows[header_index:],context,header_row=0)
+                    if table_text: sections.append(table_text)
+                text="\n".join(sections)
+                checked_at=datetime.now(timezone.utc).isoformat()
+                documents.append((
+                    text,
+                    _file_metadata(
+                        filename,
+                        source_url,
+                        text,
+                        "XLSX",
+                        checked_at,
+                        source_id=f"{source_url or 'local://'+filename}::sheet:{sheet.title}",
+                        sheet=sheet.title,
+                    ),
+                ))
+        finally:
+            workbook.close()
+        if not documents:
+            raise RuntimeError(f"No searchable cell values were extracted from XLSX: {filename}")
+        return documents
     elif ext==".csv":
-        rows=list(csv.reader(data.decode("utf-8-sig",errors="replace").splitlines()))
+        rows=[]
+        row_limit=max(1,int(settings.max_document_rows))
+        cell_limit=max(1,int(settings.max_document_cells))
+        cells_read=0
+        for index,row in enumerate(csv.reader(data.decode("utf-8-sig",errors="replace").splitlines())):
+            if index>=row_limit:
+                raise RuntimeError(f"CSV exceeds the {row_limit}-row extraction limit")
+            cells_read+=len(row)
+            if cells_read>cell_limit:
+                raise RuntimeError(f"CSV exceeds the {cell_limit}-cell extraction limit")
+            rows.append(row)
         text=format_table_rows(rows,os.path.basename(filename),header_row=0)
     elif ext in (".txt",".md"): text=data.decode("utf-8",errors="replace")
-    else: raise ValueError("Supported uploads are PDF, DOCX, TXT, and MD")
+    else:
+        raise ValueError(
+            "Unsupported document format; supported linked files are PDF, DOCX, PPTX, XLSX, CSV, TXT, and MD"
+        )
+    if not text.strip():
+        raise RuntimeError(f"No searchable text was extracted from {ext[1:].upper()} file: {filename}")
     checked_at=datetime.now(timezone.utc).isoformat()
-    return [(text,{"title":filename,"url":source_url,"category":classify_category(source_url,filename,text),
-                   "department":infer_department(source_url,filename),"academic_year":extract_academic_year(source_url+" "+filename+" "+text),
-                   "type":ext[1:].upper(),"last_checked_at":checked_at,"last_successful_sync_at":checked_at})]
+    return [(text,_file_metadata(filename,source_url,text,ext[1:].upper(),checked_at))]
 
-def ingest(filename,data,source_url=""):
-    docs=extract(filename,data,source_url)
+def ingest_extracted(filename,docs,source_url=""):
+    if not docs or not any(text.strip() for text,_ in docs):
+        raise RuntimeError(f"No searchable content extracted from {filename}")
     if os.path.splitext(filename)[1].lower()==".pdf":
         # Don't erase the last good copy until OCR has produced searchable text.
-        if not docs: return 0
         source_key=source_url or f"local://{filename}"
         old=collection.get(where={"source_key":source_key},include=["metadatas"])
         legacy=collection.get(where={"url":source_url},include=["metadatas"]) if source_url else {"ids":[],"metadatas":[]}
@@ -377,4 +522,18 @@ def ingest(filename,data,source_url=""):
         for source_id in stale: remove_source_id(source_id)
         if legacy_ids: collection.delete(ids=legacy_ids)
         return changed
-    return sum(add_document(text,meta) for text,meta in docs)
+    source_key=source_url or f"local://{filename}"
+    old=collection.get(where={"source_key":source_key},include=["metadatas"])
+    old_source_ids={
+        meta.get("source_id")
+        for meta in old.get("metadatas",[])
+        if meta.get("source_id")
+    }
+    new_source_ids={meta.get("source_id",source_key) for _,meta in docs}
+    changed=sum(add_document(text,meta) for text,meta in docs)
+    for source_id in old_source_ids-new_source_ids:
+        remove_source_id(source_id)
+    return changed
+
+def ingest(filename,data,source_url=""):
+    return ingest_extracted(filename,extract(filename,data,source_url),source_url)

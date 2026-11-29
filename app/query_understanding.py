@@ -1,6 +1,7 @@
 """Lightweight, explainable intent and entity extraction for PCCOE retrieval."""
 import re
-from .taxonomy import DEPARTMENT_HOSTS, resolve_department, extract_academic_year
+from datetime import date
+from .taxonomy import DEPARTMENT_HOSTS, resolve_department, resolve_departments, extract_academic_year
 
 _FEE_SUBTOPICS = (
     ("hostel_and_mess", r"\b(hostel|hostel fee|hostel charges|accommodation fee|residential charges|mess)\b|वसतिगृह|हॉस्टेल|हॉस्टेलचा"),
@@ -35,6 +36,11 @@ _SEMESTER = re.compile(
 _PROGRAM_OFFERING_OBJECT = re.compile(r"\b(?:courses?|programs?|programmes?|degrees?|qualifications?)\b", re.I)
 _PROGRAM_OFFERING_ACTION = re.compile(
     r"\b(?:offer(?:s|ed)?|provide(?:s|d)?|run(?:s|ning)?|available|study\s+at)\b",
+    re.I,
+)
+_DOCUMENT_REQUIREMENT_REQUEST = re.compile(
+    r"\b(?:documents?|paperwork|certificates?)\b.{0,50}\b(?:needed|required|list|checklist|submit|carry|upload|produce|prepare)\b|"
+    r"\b(?:needed|required|list|checklist|submit|carry|upload|produce|prepare)\b.{0,50}\b(?:documents?|paperwork|certificates?)\b",
     re.I,
 )
 _NAMED_PERSON_QUERY = re.compile(
@@ -157,7 +163,18 @@ def is_fee_category_breakdown_query(question: str):
 
 def analyze_query(question: str):
     """Produce an auditable query plan; it never supplies factual answers."""
-    department=resolve_department(question)
+    scope_clarifications=re.findall(
+        r"(?m)^\s*Scope clarification:\s*(.+?)\s*$",
+        question or "",
+    )
+    latest_scope=scope_clarifications[-1] if scope_clarifications else ""
+    department=next(
+        (
+            resolved for scope in reversed(scope_clarifications)
+            if (resolved:=resolve_department(scope))
+        ),
+        None,
+    ) or resolve_department(question)
     subtopic=detect_fee_subtopic(question)
     fee_related=subtopic is not None
     topic="fees" if fee_related else None
@@ -179,8 +196,18 @@ def analyze_query(question: str):
             requested.append("complete_list")
     elif re.search(r"\b(list|all|every|who are|names)\b",question,re.I) or topic=="programs" or _is_enumerative_query(question): requested=["complete_list"]
     elif topic: requested=["direct_answer"]
-    program=_program_label(question)
+    program=(_program_label(latest_scope) if latest_scope else None) or _program_label(question)
     study_year,semester=_academic_scope(question)
+    for scope in reversed(scope_clarifications):
+        scope_study_year,scope_semester=_academic_scope(scope)
+        if scope_study_year:
+            study_year=scope_study_year
+            break
+    for scope in reversed(scope_clarifications):
+        _,scope_semester=_academic_scope(scope)
+        if scope_semester:
+            semester=scope_semester
+            break
     entities=["PCCOE"] if re.search(r"pccoe|pccoepune|college",question,re.I) else []
     if department: entities.append(department[1])
     if program: entities.append(program)
@@ -198,6 +225,74 @@ def analyze_query(question: str):
         "requested_information":requested,
         "required_evidence_type":"official_fee_source" if fee_related else ("official_pccoe_source" if topic else "general_or_clarify"),
     }
+
+def resolve_relative_admission_year(question: str, today=None):
+    """Resolve relative year wording to the last completed PCCOE admission cycle."""
+    explicit_year = extract_academic_year(question or "")
+    if explicit_year:
+        return explicit_year
+    if not re.search(
+        r"\b(?:last|previous|prior)\s+(?:(?:calendar|academic|admission|admissions)\s+)?year\b",
+        question or "",
+        re.I,
+    ):
+        return None
+    today = today or date.today()
+    current_cycle_end = today.year if today.month >= 7 else today.year - 1
+    return f"{current_cycle_end - 1}-{current_cycle_end}"
+
+def is_document_requirement_query(question: str):
+    return bool(_DOCUMENT_REQUIREMENT_REQUEST.search(question or ""))
+
+def document_requirement_followup(question: str, history):
+    """Resolve an unscoped document checklist request from the latest user topic."""
+    if not is_document_requirement_query(question) or analyze_query(question).get("topic"):
+        return None
+    user_turns=[
+        row.get("content","").strip()
+        for row in reversed(history or [])
+        if row.get("role")=="user" and row.get("content")
+    ]
+    process_pattern=re.compile(
+        r"\b(?:admission|admissions|cap round|apply(?:ing|ication)?|application form|"
+        r"bonafide|bona fide|certificate|scholarship|freeship|tfws|hostel|"
+        r"exam(?:ination)? registration|exam form|revaluation|transcript|"
+        r"migration|transfer certificate|leaving certificate|internship|"
+        r"placement|training|library membership|identity card|id card)\b",
+        re.I,
+    )
+    latest_user=user_turns[0] if user_turns else ""
+    process_turn=latest_user if process_pattern.search(latest_user) else ""
+    scope_reply=bool(re.fullmatch(
+        r"\s*(?:b\.?\s*tech|btech|m\.?\s*tech|mtech|mca|b\.?\s*voc|"
+        r"first year|second year|direct second year|international|"
+        r"against cap|cap|[a-z][a-z -]{1,35} engineering)\s*[.!?]*\s*",
+        latest_user,
+        re.I,
+    ))
+    if not process_turn and scope_reply:
+        process_turn=next(
+            (turn for turn in user_turns[1:3] if process_pattern.search(turn)),
+            "",
+        )
+    if not process_turn:
+        return None
+    process_topic=analyze_query(process_turn).get("topic")
+    if not process_topic and not re.search(
+        r"\b(?:bonafide|bona fide|certificate|exam(?:ination)? registration|"
+        r"exam form|transcript|migration|identity card|id card)\b",
+        process_turn,
+        re.I,
+    ):
+        return None
+    context=process_turn
+    for turn in user_turns:
+        if turn==process_turn:
+            break
+        if re.search(r"\b(?:b\.?\s*tech|m\.?\s*tech|mca|b\.?\s*voc|"
+                     r"first year|second year|direct second year|international)\b",turn,re.I):
+            context+="\nScope clarification: "+turn
+    return context+"\nFollow-up: "+question
 
 def wants_comprehensive_answer(question: str):
     """Detect explicit requests for a broad, evidence-backed overview."""
@@ -221,13 +316,12 @@ def syllabus_course_terms(question: str):
     if named_course:
         phrase=named_course.group(1)
         phrase=re.sub(r"\b(?:b\.?\s*tech|btech|m\.?\s*tech|mtech|mca)\b"," ",phrase,flags=re.I)
-        department=resolve_department(question)
-        if department:
+        for _,department_label in resolve_departments(question):
             for alias,label in DEPARTMENT_HOSTS.items():
-                if label==department[1]:
+                if label==department_label:
                     phrase=re.sub(r"(?<!\w)"+re.escape(alias)+r"(?!\w)"," ",phrase,flags=re.I)
         terms=set(re.findall(r"[a-z0-9]+",phrase.casefold()))
-        terms-={"pccoe","college","engineering","department","program","programme","course","syllabus","curriculum","structure","content","subject","unit","units","year","semester","sem","first","second","third","fourth","final","1st","2nd","3rd","4th"}
+        terms-={"pccoe","college","engineering","department","program","programme","course","syllabus","curriculum","structure","content","subject","unit","units","year","semester","sem","first","second","third","fourth","final","1st","2nd","3rd","4th","ai","ml","and","compare","comparison","overlap","overlapping","differ","difference","differences","specialization","specializations","specialize","current","between","versus","vs"}
     else:
         stop_words={
             "a","an","the","is","are","of","for","from","in","at","about","during","and","or",
@@ -235,25 +329,27 @@ def syllabus_course_terms(question: str):
             "course","structure","content","units","unit","subject","subjects","program","programme",
             "department","semester","year","academic","b","btech","tech","m","mtech","mca","cse",
             "scope","clarification","not","want","specifically","first","second","third","fourth","final",
-            "fy","sy","ty","sem",
+            "fy","sy","ty","sem","compare","comparison","overlap","overlapping","differ","difference","differences","specialization","specializations","specialize","current","between","versus","vs","semesterwise",
         }
         terms=set(re.findall(r"[a-z0-9]+",question.casefold()))-stop_words
-        department=resolve_department(question)
-        if department:
-            department_terms=set(re.findall(r"[a-z0-9]+",department[1].casefold()))
+        for _,department_label in resolve_departments(question):
+            department_terms=set(re.findall(r"[a-z0-9]+",department_label.casefold()))
             for alias,label in DEPARTMENT_HOSTS.items():
-                if label==department[1]:
+                if label==department_label:
                     department_terms.update(re.findall(r"[a-z0-9]+",alias.casefold()))
             terms-=department_terms
-            if department[1]=="Artificial Intelligence and Machine Learning":
-                terms-={"ai","ml"}
+        terms-={"ai","ml","and","the","of","what","how","does","do","by"}
     return terms
 
 def clarify_if_underspecified(question: str, contextual_question: str = ""):
     """Ask for missing scope only when the current turn/context cannot resolve it."""
     value=" ".join((contextual_question or question).lower().split())
     intent=analyze_query(value)
+    if is_document_requirement_query(value) and not intent.get("topic"):
+        return "Which PCCOE process do you need the document list for—for example, B.Tech admission, scholarships, hostel admission, or exam registration?"
+    cutoff_query=bool(re.search(r"\b(cut.?off|cutoff|closing rank|percentile)\b",value,re.I))
     if (intent.get("topic")=="admissions" and not intent.get("program")
+            and not cutoff_query
             and not re.search(r"\b(international|working professionals?|direct second year|lateral entry)\b",value,re.I)):
         return "Which PCCOE admission route do you mean—B.Tech first year through CAP, direct second year/against CAP, B.Tech for working professionals, M.Tech, MCA, or international admissions?"
     department=intent.get("department")
@@ -301,6 +397,11 @@ def scope_clarification_followup(question: str, history):
         or re.search(r"\b20\d{2}\s*[-–/]\s*(?:\d{2}|20\d{2})\b",question)
         or _SYLLABUS_LEVEL.search(question)
     )
+    scope_only_reply=bool(
+        adds_scope
+        and not analyze_query(question).get("topic")
+        and not is_document_requirement_query(question)
+    )
     invited_scope=bool(re.search(
         r"(?:which\s+(?:pccoe\s+)?(?:department|program|programme|year|semester|course|(?:admission\s+)?route)|"
         r"if\s+you(?:\s+are|'re)?\s+interested\s+in\s+(?:a\s+)?(?:program|programme)|"
@@ -316,11 +417,12 @@ def scope_clarification_followup(question: str, history):
         and analyze_query(user_turns[-1]).get("topic")
         and re.search(r"\b(?:b\.?\s*tech|m\.?\s*tech|mca)\b",assistant_turns[-1],re.I)
     )
-    if not adds_scope or not (invited_scope or corrects_prior_answer):
+    if not adds_scope or not (invited_scope or corrects_prior_answer or scope_only_reply):
         return None
     if invited_scope:
         prompt_pattern=re.compile(
-            r"(?:which|what)\b.{0,140}\b(?:department|program|programme|year|semester|batch|course|fee)",
+            r"(?:which|what)\b.{0,140}\b(?:department|program|programme|year|semester|batch|course|fee)|"
+            r"\b(?:specify|provide|share)\b.{0,140}\b(?:department|program|programme|year|semester|batch|course|fee)",
             re.I,
         )
         first_prompt=None
@@ -339,11 +441,45 @@ def scope_clarification_followup(question: str, history):
                 None,
             )
             if root_index is not None:
-                contextual=history[root_index]["content"]
+                root_question=history[root_index]["content"]
+                root_topic=analyze_query(root_question).get("topic")
+                latest_topic=analyze_query(question).get("topic")
+                if latest_topic and root_topic and latest_topic!=root_topic:
+                    return None
+                contextual=root_question
                 for row in history[root_index+1:]:
                     if row.get("role")=="user" and row.get("content"):
                         contextual+="\nScope clarification: "+row["content"]
                 return contextual+"\nScope clarification: "+question
+    if scope_only_reply and not invited_scope:
+        def is_scope_fragment(value):
+            has_scope=bool(
+                resolve_department(value)
+                or re.search(r"\b(?:b\.?\s*tech|m\.?\s*tech|mca|b\.?\s*voc|first year|fy|direct second year|lateral entry)\b",value,re.I)
+                or re.search(r"\b20\d{2}\s*[-–/]\s*(?:\d{2}|20\d{2})\b",value)
+                or _SYLLABUS_LEVEL.search(value)
+            )
+            return bool(
+                has_scope
+                and not analyze_query(value).get("topic")
+                and not is_document_requirement_query(value)
+            )
+
+        root_index=next(
+            (
+                index for index in range(len(history)-1,-1,-1)
+                if history[index].get("role")=="user"
+                and history[index].get("content")
+                and not is_scope_fragment(history[index]["content"])
+            ),
+            None,
+        )
+        if root_index is not None:
+            contextual=history[root_index]["content"]
+            for row in history[root_index+1:]:
+                if row.get("role")=="user" and row.get("content") and is_scope_fragment(row["content"]):
+                    contextual+="\nScope clarification: "+row["content"]
+            return contextual+"\nScope clarification: "+question
     previous_user=next(
         (row.get("content","") for row in reversed(history)
          if row.get("role")=="user" and row.get("content")),

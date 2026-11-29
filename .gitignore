@@ -5,15 +5,24 @@ dist/
 __pycache__/
 .pytest_cache/
 data/chroma/
+data/chroma*/
 data/uploads/
 data/conversations.sqlite3
 data/pccoe_lexical.sqlite3
 data/*.sqlite3
+data/*.sqlite3-*
+data/*-journal
+data/*-wal
+data/*-shm
 data/*.log
-data/crawl_status.json
-data/crawl_checkpoint.json
+data/crawl_status*.json
+data/crawl_checkpoint*.json
 data/tmp*/
 tsconfig.tsbuildinfo
+
+# Local app run logs
+backend-run.*
+frontend-run.*
 
 # Runtime logs and local tooling output
 .tmp/

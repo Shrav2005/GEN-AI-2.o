@@ -1,12 +1,18 @@
 import hashlib, os, sqlite3
+import logging
 import re
+import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from contextlib import contextmanager
 import chromadb
 from .config import settings
 from .taxonomy import DEPARTMENT_HOSTS, infer_department, resolve_department
+
+logger=logging.getLogger(__name__)
+_LOCAL_SEARCH_EXECUTOR=ThreadPoolExecutor(max_workers=4,thread_name_prefix="pccoe-local-search")
 
 if settings.source_storage_mode == "persistent":
     os.makedirs(settings.chroma_path, exist_ok=True)
@@ -85,38 +91,13 @@ def _fts_search(query,limit):
     except (sqlite3.Error,OSError):
         return []
 
-_STOPWORDS = {"what", "where", "when", "which", "who", "does", "is", "are", "the", "and", "for", "from", "about", "tell", "show", "give", "find", "can", "you", "me", "college", "information", "please", "with", "that", "this", "have", "has", "how", "much", "many", "document", "documents", "available", "list", "get", "provide", "pccoe", "pccoepune", "per", "of", "in", "on", "at", "to", "a", "an", "my", "your", "their", "its", "all", "year"}
+_STOPWORDS = {"what", "where", "when", "which", "who", "does", "is", "are", "the", "and", "for", "from", "about", "tell", "show", "give", "find", "can", "you", "me", "college", "information", "please", "with", "that", "this", "have", "has", "how", "much", "many", "document", "documents", "available", "list", "get", "provide", "pccoe", "pccoepune", "per", "of", "in", "on", "at", "to", "a", "an", "my", "your", "their", "its", "all", "year", "academic"}
 
 _SYNONYMS = {"fourth": "final", "4th": "final", "curriculum": "syllabus", "curricula": "syllabus", "subjects": "subject", "systems": "system", "3rd": "third", "ty": "third", "te": "third", "2nd": "second", "sy": "second", "se": "second", "1st": "first", "fy": "first", "fe": "first", "fees": "fee", "tuition": "fee", "charges": "fee", "cost": "fee", "costs": "fee", "price": "fee", "prices": "fee", "engg": "engineering", "curriculums": "syllabus", "courses": "course", "branches": "branch", "departments": "department", "semesters": "semester", "programmes": "program", "programs": "program"}
 _SHORT_TERMS = {"ai", "it", "cs", "cse", "entc", "gpa", "cgpa", "ml", "ds", "fe", "me", "be", "hod", "mtech", "btech", "ty", "te", "sy", "se", "fy", "3rd", "2nd", "1st",
                 # Short but meaningful admissions, fee and academic terms. Dropping them
                 # removed the fee/CAP/ERP keyword from exact-match lexical search.
                 "fee", "cap", "erp", "lab", "nss", "gre", "gate", "mca", "ebc", "tfws", "sem", "ug", "pg", "phd"}
-
-_QUERY_TOPICS=(
-    ("Tuition and fees",r"\b(fees?|tuition|cost|charges?|payment|refund)\b"),
-    ("Admissions",r"\b(admission|eligibility|cap|entrance|cut.?off|application)\b"),
-    ("Scholarships and financial aid",r"\b(scholarship|tfws|ebc|freeship|financial aid)\b"),
-    ("Syllabus and curriculum",r"\b(syllabus|curriculum|course structure|course content|units?)\b"),
-    ("Academic calendars and schedules",r"\b(calendar|timetable|schedule|semester start)\b"),
-    ("Examinations and assessment",r"\b(exam|examination|assessment|revaluation|result)\b"),
-    ("Academic regulations and attendance",r"\b(attendance|progression|regulation|promotion|backlog)\b"),
-    ("Placements and careers",r"\b(placement|internship|package|salary|recruit(?:s|er|ers|ing|ment)?|career)\b"),
-    ("Faculty and official contacts",r"\b(faculty|staff|professor|teacher|hod|head of department|email|phone|contact)\b"),
-    ("Hostel and accommodation",r"\b(hostel|accommodation|mess|warden)\b"),
-    ("Campus facilities",r"\b(facility|facilities|library|laboratory|labs?|wifi|medical|infrastructure)\b"),
-    ("Notices and circulars",r"\b(notice|circular|announcement|deadline|last date)\b"),
-    ("Student welfare and safety",r"\b(grievance|anti.?ragging|counselling|welfare|safety|complaint)\b"),
-    ("Programs and departments",r"\b(programs?|courses?|branches|departments?|ug|pg|undergraduate|postgraduate|intake)\b"),
-    ("Research, projects and innovation",r"\b(research|project|incubation|innovation|patent)\b"),
-    ("Alumni",r"\b(alumni|alumnus|alumna)\b"),
-    ("Student activities and events",r"\b(clubs?|chapters?|societies|student organizations?|events?)\b"),
-    ("ERP and student services",r"\b(erp|student portal|login|portal)\b"),
-    ("Transportation and campus directions",r"\b(address|directions?|campus|visitor|transport|bus route)\b"),
-)
-
-def _query_topics(query):
-    return {category for category,pattern in _QUERY_TOPICS if re.search(pattern,query,re.I)}
 
 def _terms(value):
     words = set()
@@ -283,11 +264,21 @@ def search(query, limit=5):
     # for exact course codes, dates, amounts and document titles. Retrieve a
     # broad candidate pool, then fuse both signals instead of trusting either.
     candidate_pool=min(max(limit * 6, 80), 240, collection.count())
-    dense_result=collection.query(query_texts=[query],n_results=candidate_pool,include=["documents","metadatas","distances"])
+    search_started=time.perf_counter()
+    dense_future=_LOCAL_SEARCH_EXECUTOR.submit(
+        collection.query,
+        query_texts=[query],
+        n_results=candidate_pool,
+        include=["documents","metadatas","distances"],
+    )
+    lexical_future=_LOCAL_SEARCH_EXECUTOR.submit(_fts_search,query,candidate_pool)
+    dense_result=dense_future.result()
+    dense_finished=time.perf_counter()
+    lexical=lexical_future.result()
+    lexical_finished=time.perf_counter()
     dense_rows={}
     for index,(doc_id,doc,meta,distance) in enumerate(zip(dense_result["ids"][0],dense_result["documents"][0],dense_result["metadatas"][0],dense_result["distances"][0])):
         dense_rows[doc_id]={"text":doc,"metadata":meta,"score":1-float(distance),"dense_rank":index+1}
-    lexical=_fts_search(query,candidate_pool)
     lexical_ids=[doc_id for doc_id,_ in lexical]
     lexical_ranks={doc_id:index+1 for index,(doc_id,_) in enumerate(lexical)}
     missing=[doc_id for doc_id in lexical_ids if doc_id not in dense_rows]
@@ -297,7 +288,6 @@ def search(query, limit=5):
             dense_rows[doc_id]={"text":doc,"metadata":meta,"score":0.0,"dense_rank":None}
     rows=[]
     terms=_terms(query)
-    expected_topics=_query_topics(query)
     query_phrase=" ".join(re.findall(r"[a-zA-Z0-9]+",query.lower()))
     academic_year=re.search(r"\b20\d{2}\s*[-–/]\s*(?:\d{2}|20\d{2})\b",query)
     requested_year_ranges=_year_ranges(query)
@@ -322,12 +312,6 @@ def search(query, limit=5):
         lexical_signal=(1/(1+0.04*(lexical_rank-1))) if lexical_rank else 0
         row["line_coverage"]=line_coverage
         row["rank_score"]=(0.38*dense)+(0.26*coverage)+(0.14*line_coverage)+(0.10*title_coverage)+(0.10*lexical_signal)+(0.02*phrase_match)
-        category=str(meta.get("category", ""))
-        if expected_topics:
-            if category in expected_topics:
-                row["rank_score"]+=0.08
-            else:
-                row["rank_score"]*=0.55
         # Current staff/role questions are time-sensitive. Prefer source pages
         # that explicitly carry a newer academic-year range, and down-rank
         # dated historical minutes when a current roster is available.
@@ -394,7 +378,43 @@ def search(query, limit=5):
             elif role_pattern.search(row["text"]): row["rank_score"]-=0.08
     for row in rows:
         row["rank_score"]=max(0.0,min(1.0,row["rank_score"]))
-    return sorted(rows,key=lambda row:row["rank_score"],reverse=True)[:limit]
+    results=sorted(rows,key=lambda row:row["rank_score"],reverse=True)[:limit]
+    logger.debug(
+        "PCCOE local hybrid search completed in %.1f ms (vector %.1f ms, lexical %.1f ms)",
+        (time.perf_counter()-search_started)*1000,
+        (dense_finished-search_started)*1000,
+        (lexical_finished-search_started)*1000,
+    )
+    return results
+
+def search_source(query,source_key,limit=24):
+    """Return a bounded, query-ranked subset of chunks from one selected source."""
+    if not source_key or limit<=0:
+        return []
+    started=time.perf_counter()
+    result=collection.query(
+        query_texts=[query],
+        where={"source_key":source_key},
+        n_results=min(limit,max(1,collection.count())),
+        include=["documents","metadatas","distances"],
+    )
+    rows=[]
+    for text,metadata,distance in zip(
+        result.get("documents",[[]])[0] or [],
+        result.get("metadatas",[[]])[0] or [],
+        result.get("distances",[[]])[0] or [],
+    ):
+        rows.append({
+            "text":text,
+            "metadata":metadata,
+            "score":1-float(distance),
+            "source_scope":None,
+        })
+    logger.debug(
+        "PCCOE source expansion searched %d chunks in %.1f ms",
+        len(rows),(time.perf_counter()-started)*1000,
+    )
+    return rows
 
 if __name__ == "__main__":
     import argparse

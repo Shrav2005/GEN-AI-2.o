@@ -14,14 +14,39 @@ from fastapi import BackgroundTasks, HTTPException
 from pypdf import PdfWriter
 
 from app.store import _chunks, _terms
-from app.main import _admission_process_chunks, _compact_evidence, _compose_grounded_answer, _conversation_context, _coverage_metadatas, _filter_grounded_evidence, _format_attendance_answer, _format_category_wise_fee_answer, _format_clubs_answer, _format_faculty_answer, _format_named_faculty_profile_answer, _format_fee_answer, _format_hod_contact_answer, _format_placement_answer, _format_placement_recruiters_answer, _format_program_offerings_answer, _format_syllabus_answer, _indexed_metadatas, _is_academic_calendar_query, _is_exam_pattern_query, _is_exam_timetable_query, _is_source_location_query, _queue_source_refreshes, _refresh_official_academic_calendars, _refresh_official_exam_timetables, _schedule_answer, _source_location_answer, _syllabus_course_rows, _timetable_semester_code, _timetable_url_matches, _translate_grounded_answer, answer, generate, generate_extractively, scraper_stop, scraper_sync, source_references
+from app.document_parsing import format_table_rows, parse_cutoff_table_layout
+from app.main import _admission_process_chunks, _citation_key, _compact_evidence, _compose_grounded_answer, _conversation_context, _coverage_metadatas, _exam_timetable_evidence, _expand_document_requirement_evidence, _fallback_live_source_urls, _filter_grounded_evidence, _format_attendance_answer, _format_category_wise_fee_answer, _format_clubs_answer, _format_contact_email_answer, _format_cutoff_answer, _format_document_requirement_answer, _format_faculty_answer, _format_named_faculty_profile_answer, _format_fee_answer, _format_hod_contact_answer, _format_placement_answer, _format_placement_recruiters_answer, _format_program_offerings_answer, _format_syllabus_answer, _indexed_metadatas, _is_academic_calendar_query, _is_contact_email_query, _is_exam_pattern_query, _is_exam_timetable_query, _is_source_location_query, _queue_source_refreshes, _refresh_official_academic_calendars, _refresh_official_exam_timetables, _refresh_official_cutoff_sources, _schedule_answer, _source_location_answer, _syllabus_course_rows, _timetable_semester_code, _timetable_url_matches, _translate_grounded_answer, answer, generate, generate_extractively, scraper_stop, scraper_sync, source_references
 from app.ingest import extract
 from app.crawler import _crawlable_url, _public_host, _retryable_urls, _prioritize_unseen_seeds, _retry_unindexed_faculty_rosters, _seed_urls, _xml_payload_text, add_sitemap, extract_html, load_robots, needs_startup_crawl, request_stop
 from app.agent import PCCOEKnowledgeAgent, _looks_multilingual, _model_query_plan, _needs_model_query_plan, _preserve_query_constraints
 from app.config import settings
-from app.taxonomy import classify_category, infer_department, extract_academic_year, resolve_department
-from app.query_understanding import clarify_if_underspecified, detect_fee_subtopic, extract_named_person, is_person_profile_query, is_fee_category_breakdown_query, scope_clarification_followup, analyze_query, syllabus_course_terms, wants_comprehensive_answer
+from app.taxonomy import classify_category, infer_department, extract_academic_year, resolve_department, resolve_departments
+from app.query_understanding import clarify_if_underspecified, detect_fee_subtopic, document_requirement_followup, extract_named_person, is_document_requirement_query, is_person_profile_query, is_fee_category_breakdown_query, resolve_relative_admission_year, scope_clarification_followup, analyze_query, syllabus_course_terms, wants_comprehensive_answer
 from app.conversations import ConversationStore
+
+
+def _cutoff_layout_fixture():
+    branches=("Computer Engineering","Mechanical Engineering")
+    rounds=("1","2","3","4")
+    branch_line="Branch"+" "*20+branches[0]+" "*20+branches[1]
+    round_headers=("Category "+"".join(
+        f"{('Round-'+round_number):^14}"
+        for _branch in branches
+        for round_number in rounds
+    ))
+    ranks=("100","90","80","70","200","190","180","170")
+    percentiles=("99.5","98.5","97.5","96.5","95.5","0.4494871","93.5","92.5")
+    rank_line="GOPENS "+"".join(f"{value:^14}" for value in ranks)
+    percentile_line=" "*7+"".join(
+        f"{'('+value+')':^14}" for value in percentiles
+    )
+    return "\n".join((
+        "First Year B.Tech Cut Off AY 2025-26",
+        branch_line,
+        round_headers,
+        rank_line,
+        percentile_line,
+    ))
 
 
 class KnowledgePipelineTests(unittest.TestCase):
@@ -32,6 +57,9 @@ class KnowledgePipelineTests(unittest.TestCase):
             patch.object(settings,"groq_api_key",""),
             patch.object(settings,"source_storage_mode","persistent"),
             patch.object(settings,"crawl_mode","persistent"),
+            patch.object(settings,"runtime_source_cache_enabled",False),
+            patch.object(settings,"runtime_source_request_interval_seconds",0),
+            patch.object(settings,"live_web_fallback",False),
         ]
         for provider_patch in self.provider_patches:
             provider_patch.start()
@@ -44,6 +72,293 @@ class KnowledgePipelineTests(unittest.TestCase):
         import app.crawler as crawler_module
         crawler_module._live_source_cache.clear()
 
+    def test_runtime_source_cache_persists_hash_and_expires_old_content(self):
+        from datetime import datetime, timedelta, timezone
+        from app.runtime_source_cache import get_source, save_source, search_sources
+        url="https://www.pccoepune.com/admission-process"
+        metadata={"title":"Admission required documents","url":url,"type":"HTML"}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(settings,"data_path",directory), \
+             patch.object(settings,"runtime_source_cache_enabled",True), \
+             patch.object(settings,"runtime_source_cache_ttl_minutes",1):
+            self.assertTrue(save_source(url,[("Required documents:\n- Application form\n- Eligibility certificate",metadata)]))
+            fresh=get_source(url)
+            self.assertEqual(len(fresh),1)
+            self.assertEqual(fresh[0]["metadata"]["parsing_status"],"parsed")
+            self.assertEqual(len(fresh[0]["metadata"]["content_hash"]),64)
+            self.assertTrue(search_sources("admission required documents"))
+            old_time=(datetime.now(timezone.utc)-timedelta(minutes=2)).isoformat()
+            self.assertTrue(save_source(
+                url,
+                [("Required documents:\n- Application form\n- Eligibility certificate",metadata)],
+                fetched_at=old_time,
+            ))
+            self.assertEqual(get_source(url),[])
+            self.assertEqual(search_sources("admission required documents"),[])
+            self.assertFalse(save_source(
+                "https://example.org/admission-process",
+                [("unauthorized source",{"title":"External"})],
+            ))
+
+    def test_runtime_source_cache_reports_document_parse_failures(self):
+        from app.runtime_source_cache import cache_status, record_failure
+        url="https://www.pccoepune.com/documents/scanned-rules.pdf"
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(settings,"data_path",directory), \
+             patch.object(settings,"runtime_source_cache_enabled",True):
+            self.assertTrue(record_failure(
+                url,
+                "parse_failed",
+                title="scanned-rules.pdf",
+                source_type="PDF",
+                failure_reason="OCR failed: no OCR engine returned text",
+            ))
+            status=cache_status()
+        self.assertEqual(status["parse_failures"],1)
+        self.assertEqual(status["recent_parse_failures"][0]["url"],url)
+        self.assertEqual(status["recent_parse_failures"][0]["type"],"PDF")
+        self.assertIn("OCR failed",status["recent_parse_failures"][0]["reason"])
+
+    def test_dynamic_answer_cache_expires_after_one_minute(self):
+        import app.main as main_module
+        main_module._dynamic_lookup_cache.clear()
+        clock=[100.0]
+        result={"answer":"fresh official answer","sources":[]}
+        try:
+            with patch("app.main._dynamic_pccoe_rag",return_value=result) as discover, \
+                 patch("app.main.time.monotonic",side_effect=lambda:clock[0]), \
+                 patch("app.main.crawler.is_memory_source_mode",return_value=False), \
+                 patch.object(settings,"runtime_source_cache_ttl_minutes",1):
+                first=main_module._live_web_answer("Which holiday is next?")
+                clock[0]=159.0
+                within_minute=main_module._live_web_answer("Which holiday is next?")
+                self.assertIs(within_minute,first)
+                self.assertEqual(discover.call_count,1)
+                clock[0]=161.0
+                after_minute=main_module._live_web_answer("Which holiday is next?")
+                self.assertIs(after_minute,result)
+                self.assertEqual(discover.call_count,2)
+        finally:
+            main_module._dynamic_lookup_cache.clear()
+
+    def test_runtime_cache_ranker_weights_source_title_and_department_metadata(self):
+        from app.runtime_source_cache import save_source, search_sources
+        specific="https://computer.pccoepune.com/admission-documents"
+        generic="https://www.pccoepune.com/student-information"
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(settings,"data_path",directory), \
+             patch.object(settings,"runtime_source_cache_enabled",True), \
+             patch.object(settings,"runtime_source_cache_ttl_minutes",1):
+            self.assertTrue(save_source(specific,[(
+                "Admission required documents: marksheets and certificates.",
+                {
+                    "title":"Computer Engineering admission documents",
+                    "url":specific,
+                    "category":"Admissions",
+                    "department":"Computer Engineering",
+                    "type":"HTML",
+                },
+            )]))
+            self.assertTrue(save_source(generic,[(
+                "Admission required documents: marksheets and certificates.",
+                {
+                    "title":"PCCOE student information",
+                    "url":generic,
+                    "category":"College profile and campus",
+                    "department":"Institution-wide",
+                    "type":"HTML",
+                },
+            )]))
+
+            ranked=search_sources("Computer Engineering admission required documents")
+
+        self.assertEqual(ranked[0]["url"],specific)
+        self.assertGreater(ranked[0]["score"],ranked[1]["score"])
+        self.assertEqual(ranked[0]["department"],"Computer Engineering")
+
+    def test_crawler_reloads_fresh_runtime_source_after_process_cache_is_cleared(self):
+        import app.crawler as crawler_module
+        url="https://computer.pccoepune.com/admission-documents"
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(settings,"data_path",directory), \
+             patch.object(settings,"runtime_source_cache_enabled",True), \
+             patch.object(settings,"crawl_mode","on_demand_memory"):
+            crawler_module._cache_live_documents([(
+                "Required documents:\n- Application form\n- Eligibility certificate",
+                {"title":"Admission required documents","url":url,"category":"Admissions"},
+            )])
+            with crawler_module._live_source_cache_lock:
+                crawler_module._live_source_cache.clear()
+            hits=crawler_module.cached_source_hits(url)
+            self.assertTrue(hits)
+            self.assertTrue(hits[0]["metadata"]["content_hash"])
+            self.assertIn("fetched_at",hits[0]["metadata"])
+            self.assertTrue(crawler_module.search_live_cache("admission required documents"))
+
+    def test_persistent_mode_promotes_fresh_parsed_cache_entries_into_the_index(self):
+        import app.crawler as crawler_module
+        url="https://www.pccoepune.com/downloads/service-guide.txt"
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(settings,"data_path",directory), \
+             patch.object(settings,"runtime_source_cache_enabled",True), \
+             patch.object(settings,"source_storage_mode","persistent"), \
+             patch.object(settings,"crawl_mode","persistent"), \
+             patch("app.crawler.add_document",return_value=1) as index_source:
+            crawler_module._cache_live_documents([(
+                "The student services desk is open from 9am to 5pm.",
+                {"title":"service-guide.txt","url":url,"type":"TXT"},
+            )])
+            with crawler_module._live_source_cache_lock:
+                crawler_module._live_source_cache.clear()
+            hits=crawler_module.cached_source_hits(url)
+        self.assertTrue(hits)
+        index_source.assert_called_once()
+        self.assertEqual(index_source.call_args.args[1]["type"],"TXT")
+
+    def test_linked_document_helpers_include_plain_text_and_header_named_files(self):
+        from bs4 import BeautifulSoup
+        import app.crawler as crawler_module
+        page=BeautifulSoup(
+            '<a href="/docs/guide.txt">Guide</a><a href="/docs/rules.md">Rules</a>',
+            "html.parser",
+        )
+        with patch("app.crawler.safe_url",return_value=True):
+            links=crawler_module._embedded_links(
+                page,"https://www.pccoepune.com/student-services",
+            )
+        self.assertEqual(links,[
+            "https://www.pccoepune.com/docs/guide.txt",
+            "https://www.pccoepune.com/docs/rules.md",
+        ])
+        details=crawler_module._source_file_details(
+            "https://www.pccoepune.com/download?id=123",
+            {
+                "content-type":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "content-disposition":"attachment; filename*=UTF-8''service%20charges.xlsx",
+            },
+            b"PK\x03\x04workbook",
+        )
+        self.assertEqual(details["type"],"XLSX")
+        self.assertEqual(details["title"],"service charges.xlsx")
+
+    def test_inline_javascript_syllabus_links_are_discovered(self):
+        from bs4 import BeautifulSoup
+        import app.crawler as crawler_module
+        page=BeautifulSoup("<script>const rows=[{text:'2026-27 syllabus',link:'./assets/SY-2026-27.pdf'}];</script>","html.parser")
+        with patch("app.crawler.safe_url",return_value=True):
+            links=crawler_module._embedded_links(page,"https://aiml.pccoepune.com/syllabus")
+        self.assertIn("https://aiml.pccoepune.com/assets/SY-2026-27.pdf",links)
+        self.assertTrue(crawler_module._js_object_records("const rows=[{text:'2026-27 syllabus',link:'./assets/SY-2026-27.pdf'}]"))
+
+    def test_comparison_query_resolves_both_departments_without_course_focus(self):
+        question="Compare the current B.Tech curriculum for Computer Engineering and AI & ML. What subjects overlap, and how do their specializations differ by semester? Cite the syllabus pages."
+        self.assertEqual([label for _,label in resolve_departments(question)],["Computer Engineering","Artificial Intelligence and Machine Learning"])
+        self.assertEqual(syllabus_course_terms(question),set())
+
+    def test_live_refresh_parses_and_indexes_header_named_spreadsheet_once(self):
+        from openpyxl import Workbook
+        import app.crawler as crawler_module
+        from app.ingest import extract
+
+        workbook=Workbook()
+        sheet=workbook.active
+        sheet.title="Service charges"
+        sheet.append(["Service","Amount"])
+        sheet.append(["Student services","0"])
+        payload=BytesIO()
+        workbook.save(payload)
+        url="https://www.pccoepune.com/download?id=123"
+        headers={
+            "content-type":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "content-disposition":"attachment; filename=charges.xlsx",
+        }
+        class Client:
+            def __enter__(self): return self
+            def __exit__(self,*_args): return None
+
+        with patch("app.crawler.safe_url",return_value=True), \
+             patch("app.crawler.httpx.Client",return_value=Client()), \
+             patch("app.crawler._fetch_scoped_source",return_value=(200,headers,payload.getvalue(),url,None)), \
+             patch("app.crawler._cache_live_documents",return_value=1), \
+             patch("app.ingest.extract",wraps=extract) as parse_file, \
+             patch("app.ingest.ingest_extracted",return_value=1) as index_file:
+            result=crawler_module.refresh_live_source(url,query="service charge")
+
+        self.assertEqual(result,1)
+        parse_file.assert_called_once()
+        index_file.assert_called_once()
+        filename,documents,source_url=index_file.call_args.args
+        self.assertEqual(filename,"charges.xlsx")
+        self.assertEqual(source_url,url)
+        self.assertIn("Amount: 0",documents[0][0])
+        self.assertEqual(documents[0][1]["sheet"],"Service charges")
+
+    def test_persistent_crawler_downloads_and_indexes_linked_text_file(self):
+        import app.crawler as crawler_module
+
+        url="https://www.pccoepune.com/downloads/student-services.txt"
+        content=b"Student support desk hours: Monday to Friday, 9am to 5pm."
+        class Robots:
+            def can_fetch(self,_agent,_url): return True
+        class Response:
+            status_code=200
+            headers={"content-type":"text/plain; charset=utf-8","content-length":str(len(content))}
+            is_redirect=False
+            def raise_for_status(self): return None
+            async def aiter_bytes(self): yield content
+        class Stream:
+            async def __aenter__(self): return Response()
+            async def __aexit__(self,*_args): return None
+        class Client:
+            async def __aenter__(self): return self
+            async def __aexit__(self,*_args): return None
+            def stream(self,_method,_url): return Stream()
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(settings,"source_storage_mode","persistent"), \
+             patch.object(settings,"crawl_mode","persistent"), \
+             patch.object(settings,"max_crawl_pages",5), \
+             patch("app.crawler._status_path",Path(directory)/"crawl_status.json"), \
+             patch("app.crawler._checkpoint_path",Path(directory)/"crawl_checkpoint.json"), \
+             patch("app.crawler._read_json",return_value=None), \
+             patch("app.crawler.last_sync",{"status":"never","errors":[]}), \
+             patch("app.crawler._seed_urls",return_value=[url]) as seeds, \
+             patch("app.crawler._url_rejection",return_value=None), \
+             patch("app.crawler.load_robots",new=AsyncMock(return_value=(Robots(),[]))), \
+             patch("app.crawler.add_sitemap",new=AsyncMock(return_value=True)), \
+             patch("app.crawler.httpx.AsyncClient",return_value=Client()), \
+             patch("app.ingest.collection.get",return_value={"ids":[],"metadatas":[]}), \
+             patch("app.ingest.add_document",return_value=1) as index_document:
+            result=asyncio.run(crawler_module.crawl())
+
+        seeds.assert_called_once_with()
+        self.assertEqual(result["status"],"complete",result)
+        index_document.assert_called_once()
+        text,metadata=index_document.call_args.args
+        self.assertIn("Student support desk hours",text)
+        self.assertEqual(metadata["type"],"TXT")
+        self.assertEqual(metadata["url"],url)
+        self.assertEqual(metadata["parsing_status"],"parsed")
+        self.assertIn("fetched_at",metadata)
+
+    def test_table_parser_handles_rows_wider_than_header(self):
+        formatted=format_table_rows(
+            [["Program","Admission route"],["B.Tech","CAP","Additional official note"]],
+            context="Admission process",
+            header_row=0,
+        )
+        self.assertIn("Column 3: Additional official note",formatted)
+
+    def test_short_unknown_topic_still_reaches_live_official_discovery(self):
+        live={"answer":"PCCOE's latest published holiday notice is cited here.","sources":[]}
+        with patch("app.main.knowledge_agent.retrieve",return_value=[]), \
+             patch("app.main._live_web_answer",return_value=live) as discover:
+            result=answer("holiday")
+
+        self.assertIs(result,live)
+        discover.assert_called_once()
+        self.assertEqual(discover.call_args.args[0],"holiday")
+
     def test_on_demand_live_refresh_caches_page_without_persisting_it(self):
         import app.crawler as crawler_module
 
@@ -54,15 +369,18 @@ class KnowledgePipelineTests(unittest.TestCase):
             content=b"<html><title>Admission process</title><body><main><h1>Admission process</h1><p>Applications open for BTech admission.</p></main></body></html>"
             text=""
             def raise_for_status(self): return None
+            def iter_bytes(self): yield self.content
 
         class Client:
             def __enter__(self): return self
             def __exit__(self,*args): return None
             def get(self,url):
                 if url.endswith("/robots.txt"):
-                    return Mock(status_code=404)
+                    return Mock(status_code=404,headers={},iter_bytes=lambda:iter(()))
                 return Response()
+            def stream(self,method,url): return nullcontext(self.get(url))
 
+        from contextlib import nullcontext
         url="https://www.pccoepune.com/admission-process"
         with patch.object(settings,"crawl_mode","on_demand_memory"), \
              patch("app.crawler.safe_url",return_value=True), \
@@ -83,9 +401,10 @@ class KnowledgePipelineTests(unittest.TestCase):
                 self.status_code=status
                 self.headers=headers or {}
                 self.text=text
-                self.content=content
+                self.content=content or text.encode("utf-8")
                 self.is_redirect=status in {301,302,303,307,308}
             def raise_for_status(self): return None
+            def iter_bytes(self): yield self.content
 
         class Client:
             def __init__(self): self.urls=[]
@@ -100,6 +419,9 @@ class KnowledgePipelineTests(unittest.TestCase):
                 if url=="https://www.pccoepune.com/start":
                     return Response(302,headers={"location":"https://computer.pccoepune.com/private/target"})
                 raise AssertionError(f"Unexpected URL: {url}")
+            def stream(self,method,url):
+                from contextlib import nullcontext
+                return nullcontext(self.get(url))
 
         client=Client()
         with patch.object(settings,"crawl_mode","on_demand_memory"), \
@@ -108,6 +430,40 @@ class KnowledgePipelineTests(unittest.TestCase):
             result=crawler_module.refresh_live_source("https://www.pccoepune.com/start")
         self.assertEqual(result,0)
         self.assertNotIn("https://computer.pccoepune.com/private/target",client.urls)
+
+    def test_runtime_sitemap_discovery_keeps_only_relevant_official_urls(self):
+        import app.crawler as crawler_module
+        from contextlib import nullcontext
+        class Response:
+            def __init__(self,status,body=b"",headers=None):
+                self.status_code=status
+                self.headers=headers or {}
+                self.body=body
+            def iter_bytes(self): yield self.body
+
+        class Client:
+            def __enter__(self): return self
+            def __exit__(self,*args): return None
+            def stream(self,method,url):
+                if url=="https://www.pccoepune.com/robots.txt":
+                    response=Response(200,b"Sitemap: https://www.pccoepune.com/sitemap.xml")
+                elif url=="https://www.pccoepune.com/sitemap.xml":
+                    response=Response(200,b"""<urlset>
+                      <url><loc>https://www.pccoepune.com/admission-documents.php</loc></url>
+                      <url><loc>https://www.pccoepune.com/academic-calendar.php</loc></url>
+                      <url><loc>https://example.org/admission-documents</loc></url>
+                    </urlset>""")
+                else:
+                    raise AssertionError(f"Unexpected URL: {url}")
+                return nullcontext(response)
+
+        with patch("app.crawler.safe_url",side_effect=lambda url:url.startswith("https://www.pccoepune.com/")), \
+             patch("app.crawler.httpx.Client",return_value=Client()):
+            urls=crawler_module.discover_sitemap_urls(
+                "https://www.pccoepune.com/admission-home.php",
+                "B.Tech admission required documents",
+            )
+        self.assertEqual(urls,["https://www.pccoepune.com/admission-documents.php"])
 
     def test_on_demand_mode_skips_disk_checkpoints_and_full_crawls(self):
         import app.crawler as crawler_module
@@ -266,6 +622,497 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(plan["topic"],"admissions")
         self.assertEqual(plan["program"],"B.Tech")
 
+    def test_year_only_followup_keeps_btech_document_request_after_answer(self):
+        history=[
+            {"role":"user","content":"List documents needed for B.Tech admission"},
+            {"role":"assistant","content":"The M.Tech checklist lists a degree certificate and GATE scorecard."},
+        ]
+        contextual=scope_clarification_followup("2026-2027",history)
+        self.assertIn("List documents needed for B.Tech admission",contextual)
+        self.assertIn("Scope clarification: 2026-2027",contextual)
+        self.assertNotIn("M.Tech",contextual)
+        plan=analyze_query(contextual)
+        self.assertEqual(plan["program"],"B.Tech")
+        self.assertEqual(plan["academic_year"],"2026-2027")
+
+    def test_latest_scope_year_overrides_earlier_explicit_year(self):
+        contextual=(
+            "B.Tech admission documents for 2026-2027\n"
+            "Scope clarification: 2025-2026"
+        )
+        self.assertEqual(analyze_query(contextual)["academic_year"],"2025-2026")
+
+    def test_document_filter_separates_program_and_source_year(self):
+        question=(
+            "List documents needed for B.Tech admission\n"
+            "Scope clarification: 2026-2027"
+        )
+        current_btech={
+            "text":"Required Documents for B.Tech Admission 2026-2027:\n1. SSC marksheet\n2. HSC marksheet",
+            "metadata":{
+                "title":"B.Tech Admission Documents 2026-2027",
+                "url":"https://www.pccoepune.com/btech-admission-documents-2026-2027.pdf",
+            },
+        }
+        mtech={
+            "text":"Required Documents for M.Tech Admission 2026-2027:\n1. Degree certificate\n2. GATE scorecard",
+            "metadata":{
+                "title":"M.Tech Admission Documents 2026-2027",
+                "url":"https://www.pccoepune.com/mtech-admission-documents-2026-2027.pdf",
+            },
+        }
+        stale_btech={
+            "text":"Required Documents for B.Tech Admission 2026-2027:\n1. SSC marksheet\n2. HSC marksheet",
+            "metadata":{
+                "title":"B.Tech Admission Documents 2025-2026",
+                "url":"https://www.pccoepune.com/btech-admission-documents-2025-2026.pdf",
+            },
+        }
+        self.assertEqual(
+            _filter_grounded_evidence(question,[mtech,stale_btech,current_btech]),
+            [current_btech],
+        )
+
+    def test_year_only_answer_uses_only_matching_btech_checklist_sources(self):
+        history=[
+            {"role":"user","content":"List documents needed for B.Tech admission"},
+            {"role":"assistant","content":"The official B.Tech checklist lists admission documents."},
+        ]
+        current_btech={
+            "text":"Required Documents for B.Tech Admission 2026-2027:\n1. SSC marksheet\n2. HSC marksheet",
+            "metadata":{
+                "title":"B.Tech Admission Documents 2026-2027",
+                "url":"https://www.pccoepune.com/btech-admission-documents-2026-2027.pdf",
+                "type":"PDF",
+                "page":1,
+            },
+            "rank_score":0.8,
+        }
+        mtech={
+            "text":"Required Documents for M.Tech Admission 2026-2027:\n1. Degree certificate\n2. GATE scorecard",
+            "metadata":{
+                "title":"M.Tech Admission Documents 2026-2027",
+                "url":"https://www.pccoepune.com/mtech-admission-documents-2026-2027.pdf",
+                "type":"PDF",
+                "page":1,
+            },
+            "rank_score":0.9,
+        }
+        with patch("app.main.knowledge_agent.retrieve",return_value=[mtech,current_btech]), \
+             patch("app.main.crawler.cached_source_hits",return_value=[]):
+            result=answer("2026-2027",history)
+        self.assertIn("SSC marksheet",result["answer"])
+        self.assertNotIn("GATE scorecard",result["answer"])
+        self.assertEqual(
+            [source["url"].split("#page=")[0] for source in result["sources"]],
+            [current_btech["metadata"]["url"]],
+        )
+
+    def test_expanded_checklist_chunks_are_rechecked_for_scope(self):
+        question=(
+            "List documents needed for B.Tech admission\n"
+            "Scope clarification: 2026-2027"
+        )
+        current_btech={
+            "text":"Required Documents for B.Tech Admission 2026-2027:\n1. SSC marksheet\n2. HSC marksheet",
+            "metadata":{
+                "title":"B.Tech Admission Documents 2026-2027",
+                "url":"https://www.pccoepune.com/admission-documents-2026-2027",
+            },
+        }
+        expanded_mtech={
+            "text":"Required Documents for M.Tech Admission 2026-2027:\n1. Degree certificate\n2. GATE scorecard",
+            "metadata":{
+                "title":"B.Tech Admission Documents 2026-2027",
+                "url":"https://www.pccoepune.com/admission-documents-2026-2027",
+            },
+        }
+        with patch("app.main.crawler.cached_source_hits",return_value=[expanded_mtech]):
+            result=_expand_document_requirement_evidence(question,[current_btech])
+        self.assertEqual(result,[current_btech])
+
+    def test_relative_cutoff_year_resolves_to_last_completed_admission_cycle(self):
+        from datetime import date
+        self.assertEqual(
+            resolve_relative_admission_year("last year CET cutoff",date(2026,11,29)),
+            "2025-2026",
+        )
+        self.assertEqual(
+            resolve_relative_admission_year("last year CET cutoff",date(2026,3,1)),
+            "2024-2025",
+        )
+        self.assertEqual(
+            resolve_relative_admission_year("cutoff for 2024-25",date(2026,11,29)),
+            "2024-2025",
+        )
+
+    def test_cutoff_query_rewrite_preserves_program_year_category_and_round(self):
+        question="B.Tech first year CET cutoff 2025-26 branch Computer category GOPENS CAP Round II"
+        rewritten=_preserve_query_constraints(question,"official PCCOE cutoff")
+        self.assertTrue(_needs_model_query_plan(question))
+        for constraint in ("B.Tech","first year","2025-26","Computer Engineering","GOPENS","CAP Round II","CET"):
+            self.assertIn(constraint.casefold(),rewritten.casefold())
+
+    def test_cutoff_layout_parser_binds_branch_round_rank_and_percentile(self):
+        records,schema=parse_cutoff_table_layout(
+            _cutoff_layout_fixture(),
+            academic_year="2025-2026",
+            page_number=1,
+        )
+        self.assertEqual(
+            schema,
+            {
+                "branches":["Computer Engineering","Mechanical Engineering"],
+                "rounds":["1","2","3","4"],
+                "title":"First Year B.Tech Cut Off AY 2025-26",
+            },
+        )
+        self.assertEqual(len(records.splitlines()),8)
+        self.assertIn(
+            "Branch: Computer Engineering | Category: GOPENS | CAP round: 1 | Cutoff rank: 100 | Percentile: 99.5 | PDF page: 1",
+            records,
+        )
+        self.assertIn(
+            "Branch: Mechanical Engineering | Category: GOPENS | CAP round: 4 | Cutoff rank: 170 | Percentile: 92.5 | PDF page: 1",
+            records,
+        )
+
+    def test_cutoff_pdf_ingestion_adds_structured_page_cited_rows(self):
+        class FakePage:
+            def extract_text(self,**_kwargs):
+                return _cutoff_layout_fixture()
+
+        class FakeReader:
+            pages=[FakePage()]
+
+        with patch("app.ingest.PdfReader",return_value=FakeReader()):
+            documents=extract(
+                "FY-Btech-cutoff-2025-26.pdf",
+                b"pdf",
+                "https://www.pccoepune.com/pdf/cutoff/FY-Btech-cutoff-2025-26.pdf",
+            )
+        table=next((text,metadata) for text,metadata in documents
+                   if metadata.get("extraction")=="pypdf-layout-cutoff-table")
+        self.assertIn("Branch: Computer Engineering",table[0])
+        self.assertEqual(table[1]["page"],1)
+        self.assertTrue(table[1]["source_id"].endswith("::page:1::cutoff-table"))
+        self.assertEqual(table[1]["parsing_status"],"parsed")
+
+    def test_cutoff_followup_returns_broad_verified_range_without_reasking_route(self):
+        history=[
+            {"role":"user","content":"What was the PCCOE cutoff last year for CET?"},
+            {"role":"assistant","content":"Which admission route do you mean—B.Tech first year through CAP?"},
+        ]
+        year=resolve_relative_admission_year("last year CET cutoff")
+        layout=_cutoff_layout_fixture()
+        table_text,_=parse_cutoff_table_layout(
+            layout,
+            academic_year=year,
+            page_number=1,
+        )
+        hit={
+            "text":table_text,
+            "metadata":{
+                "title":"FY-Btech-cutoff.pdf",
+                "url":"https://www.pccoepune.com/pdf/cutoff/FY-Btech-cutoff.pdf",
+                "source_key":"https://www.pccoepune.com/pdf/cutoff/FY-Btech-cutoff.pdf",
+                "source_id":"cutoff::page:1::cutoff-table",
+                "page":1,
+                "type":"PDF",
+                "academic_year":year,
+                "fetched_at":"2026-11-29T12:00:00+00:00",
+            },
+            "score":1.0,
+            "rank_score":1.0,
+        }
+        with patch.object(settings,"live_web_fallback",True), \
+             patch("app.main.knowledge_agent.retrieve",return_value=[]), \
+             patch("app.main._refresh_official_cutoff_sources",return_value=[hit]) as refresh:
+            result=answer("B.Tech first year",history)
+        self.assertEqual(result["generation"],"structured-cutoff-table")
+        self.assertIn(year,result["answer"])
+        self.assertIn("There is no single college-wide cutoff",result["answer"])
+        self.assertIn("**0.4494871**",result["answer"])
+        self.assertIn("does not identify which entrance exam",result["answer"])
+        self.assertNotIn("Which PCCOE admission route",result["answer"])
+        self.assertEqual(result["sources"][0]["url"],hit["metadata"]["url"]+"#page=1")
+        refresh.assert_called_once()
+        self.assertEqual(refresh.call_args.args[1],year)
+
+    def test_specific_cutoff_query_filters_exact_branch_category_and_round(self):
+        table_text,_=parse_cutoff_table_layout(
+            _cutoff_layout_fixture(),
+            academic_year="2025-2026",
+            page_number=1,
+        )
+        hit={
+            "text":table_text,
+            "metadata":{
+                "title":"FY-Btech-cutoff.pdf",
+                "url":"https://www.pccoepune.com/pdf/cutoff/FY-Btech-cutoff.pdf",
+                "source_key":"https://www.pccoepune.com/pdf/cutoff/FY-Btech-cutoff.pdf",
+                "page":1,
+                "type":"PDF",
+                "academic_year":"2025-2026",
+            },
+            "rank_score":1.0,
+        }
+        result=_format_cutoff_answer(
+            "B.Tech first year Computer Engineering cutoff 2025-26 category GOPENS CAP Round 1",
+            [hit],
+            "2025-2026",
+        )
+        self.assertIsNotNone(result)
+        self.assertIn("Computer Engineering — GOPENS, CAP Round 1: rank 100, percentile 99.5",result["answer"])
+        self.assertNotIn("Mechanical Engineering",result["answer"])
+
+    def test_document_list_followup_inherits_the_previous_admission_topic(self):
+        history=[
+            {"role":"user","content":"B.Tech admission process"},
+            {"role":"assistant","content":"Here are the official admission steps."},
+        ]
+        contextual=document_requirement_followup("list of documents needed",history)
+        self.assertEqual(
+            contextual,
+            "B.Tech admission process\nFollow-up: list of documents needed",
+        )
+        self.assertEqual(analyze_query(contextual)["topic"],"admissions")
+        self.assertTrue(is_document_requirement_query(contextual))
+
+    def test_document_list_does_not_reuse_an_old_process_after_topic_changes(self):
+        history=[
+            {"role":"user","content":"Admission process"},
+            {"role":"assistant","content":"Here are the admission routes."},
+            {"role":"user","content":"Which companies recruit from PCCOE?"},
+            {"role":"assistant","content":"The official placement page lists several companies."},
+        ]
+        self.assertIsNone(document_requirement_followup("list of documents needed",history))
+        with patch.object(settings,"llm_provider","mock"), \
+             patch("app.main.knowledge_agent.retrieve") as retrieve:
+            result=answer("list of documents needed",history)
+        self.assertIn("Which PCCOE process",result["answer"])
+        retrieve.assert_not_called()
+
+    def test_unscoped_document_list_request_asks_what_process(self):
+        with patch.object(settings,"llm_provider","mock"), \
+             patch("app.main.knowledge_agent.retrieve") as retrieve:
+            result=answer("list of documents needed")
+        self.assertIn("Which PCCOE process",result["answer"])
+        self.assertEqual(result["generation"],"clarification")
+        retrieve.assert_not_called()
+
+    def test_admissions_category_does_not_make_testimonial_a_document_checklist(self):
+        question="B.Tech admission\nFollow-up: list of documents needed"
+        testimonial={
+            "text":"The academic rigor, practical exposure, and faculty guidance helped me develop confidence.",
+            "metadata":{
+                "title":"PCCOE Admissions Open | Student Testimonial",
+                "url":"https://www.pccoepune.com/admissions.php",
+                "category":"Admissions",
+                "type":"HTML",
+            },
+            "rank_score":0.99,
+        }
+        checklist={
+            "text":"Required Documents for B.Tech admission:\n1. SSC marksheet\n2. HSC marksheet\n3. Leaving certificate",
+            "metadata":{
+                "title":"B.Tech Admission Required Documents",
+                "url":"https://www.pccoepune.com/admission-documents.php",
+                "category":"Admissions",
+                "type":"HTML",
+            },
+            "rank_score":0.8,
+        }
+        filtered=_filter_grounded_evidence(question,[testimonial,checklist])
+        self.assertEqual([hit["metadata"]["title"] for hit in filtered],[
+            "B.Tech Admission Required Documents",
+        ])
+
+    def test_document_list_followup_uses_fresh_checklist_evidence(self):
+        import app.crawler as crawler_module
+        history=[
+            {"role":"user","content":"B.Tech admission process"},
+            {"role":"assistant","content":"Here are the official admission steps."},
+        ]
+        url="https://www.pccoepune.com/admission-home.php"
+        document=(
+            "B.Tech Admission - Required Documents\n"
+            "1. SSC marksheet\n"
+            "2. HSC marksheet\n"
+            "3. Leaving certificate"
+        )
+        metadata={
+            "title":"B.Tech Admission Required Documents",
+            "url":url,"source_key":url,"source_id":url,
+            "category":"Admissions","type":"HTML","department":"Institution-wide",
+        }
+
+        def refresh(url_to_refresh,timeout=10,query=None,related_limit=3):
+            if url_to_refresh==url:
+                crawler_module._cache_live_documents([(document,metadata)],query=query)
+                return 1
+            return 0
+
+        with patch.object(settings,"source_storage_mode","memory"), \
+             patch.object(settings,"crawl_mode","on_demand_memory"), \
+             patch.object(settings,"live_web_fallback",True), \
+             patch.object(settings,"llm_provider","mock"), \
+             patch.object(settings,"gemini_api_key",""), \
+             patch.object(settings,"groq_api_key",""), \
+             patch("app.main.crawler.safe_url",return_value=True), \
+             patch("app.main.crawler.refresh_live_source",side_effect=refresh), \
+             patch("app.main.knowledge_agent.retrieve",return_value=[]), \
+             patch("app.main.collection.get") as persistent_read:
+            result=answer("list of documents needed",history)
+
+        self.assertIn("SSC marksheet",result["answer"])
+        self.assertIn("HSC marksheet",result["answer"])
+        self.assertEqual(result["generation"],"dynamic-document-checklist")
+        self.assertEqual(result["sources"][0]["url"],url)
+        persistent_read.assert_not_called()
+
+    def test_document_checklist_formats_table_rows_and_stops_before_next_section(self):
+        url="https://www.pccoepune.com/admission-home.php"
+        evidence=[{
+            "text":(
+                "List of Documents\n"
+                "The following documents are required at admission\ufffd\n"
+                "- All original certificates hard copy and scan copy\n"
+                "- Two sets of self attested xerox copies\n"
+                "List of Documents | Sr. No. | Documents\n"
+                "List of Documents | 1 | ERP Admission Form\n"
+                "List of Documents | 2 | Allotment Letter\n"
+                "List of Documents | 3 | MHT-CET 2026 Score Card\n"
+                "Admission Steps\n"
+                "Admission Steps | 1 | Guidance Desk\n"
+            ),
+            "metadata":{
+                "title":"B.Tech Admission Documents 2025-26",
+                "url":url,"source_key":url,"source_id":url,
+                "category":"Admissions","type":"HTML",
+            },
+        }]
+
+        answer_text=_format_document_requirement_answer(
+            evidence,
+            {_citation_key(url,None):"[1]"},
+        )
+
+        self.assertIn("**B.Tech Admission Documents 2025-26** [1]",answer_text)
+        self.assertIn("- All original certificates hard copy and scan copy",answer_text)
+        self.assertIn("- ERP Admission Form",answer_text)
+        self.assertIn("- Allotment Letter",answer_text)
+        self.assertNotIn("- ERP Admission Form [1]",answer_text)
+        self.assertIn("Year note:",answer_text)
+        self.assertIn("2026",answer_text)
+        self.assertNotIn("The following documents",answer_text)
+        self.assertNotIn("Sr. No.",answer_text)
+        self.assertNotIn("Guidance Desk",answer_text)
+        self.assertNotIn("�",answer_text)
+
+    def test_document_checklist_keeps_original_chunk_order(self):
+        url="https://www.pccoepune.com/admission-home.php"
+        evidence=[
+            {
+                "text":"Required Documents\n2. HSC marksheet",
+                "metadata":{"title":"Required Documents","url":url,"chunk":1},
+            },
+            {
+                "text":"Required Documents\n1. SSC marksheet",
+                "metadata":{"title":"Required Documents","url":url,"chunk":0},
+            },
+        ]
+
+        answer_text=_format_document_requirement_answer(
+            evidence,
+            {_citation_key(url,None):"[1]"},
+        )
+
+        self.assertLess(answer_text.index("SSC marksheet"),answer_text.index("HSC marksheet"))
+
+    def test_btech_admission_followup_uses_live_official_seeds_without_search_models(self):
+        import app.crawler as crawler_module
+        history=[
+            {"role":"user","content":"Admission process"},
+            {"role":"assistant","content":"Which PCCOE admission route do you mean—B.Tech first year through CAP, direct second year/against CAP, B.Tech for working professionals, M.Tech, MCA, or international admissions?"},
+        ]
+        url="https://www.pccoepune.com/admission-home.php"
+        document=(
+            "First Year B.Tech CAP Admission Process\n"
+            "Step 1: Complete the official CAP application and document verification.\n"
+            "Step 2: After allotment, complete seat acceptance and submit the PCCOE ERP pre-admission form."
+        )
+        metadata={
+            "title":"First Year B.Tech CAP Admission Process",
+            "url":url,"source_key":url,"source_id":url,"category":"Admissions",
+            "type":"HTML","department":"Institution-wide",
+        }
+
+        def refresh(url_to_refresh,timeout=10,query=None,related_limit=3):
+            if url_to_refresh==url:
+                crawler_module._cache_live_documents([(document,metadata)],query=query)
+                return 1
+            return 0
+
+        with patch.object(settings,"source_storage_mode","memory"), \
+             patch.object(settings,"crawl_mode","on_demand_memory"), \
+             patch.object(settings,"live_web_fallback",True), \
+             patch.object(settings,"llm_provider","mock"), \
+             patch.object(settings,"gemini_api_key",""), \
+             patch.object(settings,"groq_api_key",""), \
+             patch("app.main.crawler.safe_url",return_value=True), \
+             patch("app.main.crawler.refresh_live_source",side_effect=refresh), \
+             patch("app.main.knowledge_agent.retrieve",return_value=[]), \
+             patch("app.main.collection.get") as persistent_read:
+            candidates=_fallback_live_source_urls("Admission process; B.Tech")
+            result=answer("B tech admission i want",history)
+
+        self.assertIn(url,candidates)
+        self.assertIn("Step 1: Complete the official CAP application",result["answer"])
+        self.assertIn("Step 2: After allotment",result["answer"])
+        self.assertEqual(result["generation"],"dynamic-web-rag")
+        self.assertEqual(result["sources"][0]["url"],url)
+        persistent_read.assert_not_called()
+
+    def test_exam_timetable_scope_survives_reworded_clarifications(self):
+        history=[
+            {"role":"user","content":"Exam timetable"},
+            {"role":"assistant","content":"Which semester and academic year (and program, if relevant) do you need the exam timetable for?"},
+            {"role":"user","content":"7th sem computer 2027"},
+            {"role":"assistant","content":"Please specify the semester and academic year for the Computer Engineering exam timetable."},
+        ]
+        contextual=scope_clarification_followup("7th semester and 2026-2027",history)
+        self.assertIn("Exam timetable",contextual)
+        self.assertIn("7th sem computer 2027",contextual)
+        self.assertIn("2026-2027",contextual)
+        self.assertTrue(_is_exam_timetable_query(contextual))
+        plan=analyze_query(contextual)
+        self.assertEqual(plan["topic"],"schedules")
+        self.assertEqual(plan["department"],"Computer Engineering")
+        self.assertEqual(plan["semester"],"7")
+        self.assertEqual(plan["academic_year"],"2026-2027")
+
+    def test_complete_timetable_scope_does_not_repeat_model_clarification(self):
+        history=[
+            {"role":"user","content":"Exam timetable"},
+            {"role":"assistant","content":"Which semester and academic year (and program, if relevant) do you need the exam timetable for?"},
+            {"role":"user","content":"7th sem computer 2027"},
+            {"role":"assistant","content":"Please specify the semester and academic year for the Computer Engineering exam timetable."},
+        ]
+        with patch.object(settings,"source_storage_mode","memory"), \
+             patch("app.main._has_configured_model",return_value=True), \
+             patch("app.main._needs_model_query_plan",return_value=True), \
+             patch("app.main._model_query_plan",return_value=((),"Please specify the semester and academic year.",True)), \
+             patch("app.main._refresh_official_exam_timetables",return_value=[]) as refresh, \
+             patch("app.main.knowledge_agent.retrieve",return_value=[]), \
+             patch("app.main._live_web_answer",return_value=None):
+            result=answer("7th semester and 2026-2027",history)
+        refresh.assert_called_once()
+        routed_question=refresh.call_args.args[0]
+        self.assertIn("Exam timetable",routed_question)
+        self.assertEqual(analyze_query(routed_question)["semester"],"7")
+        self.assertNotEqual(result["generation"],"clarification")
+
     def test_syllabus_program_correction_keeps_original_question_context(self):
         history=[
             {"role":"user","content":"give me syllabus of machine learning from computer science and engineering(AI and ML)"},
@@ -327,7 +1174,8 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "rank_score":0.99,"score":0.99,
             },
         ]
-        result=_format_program_offerings_answer(question,hits)
+        with patch("app.main.collection.get",return_value={"documents":[],"metadatas":[]}):
+            result=_format_program_offerings_answer(question,hits)
         self.assertIsNotNone(result)
         message,used=result
         self.assertIn("Software Engineering",message)
@@ -359,7 +1207,43 @@ class KnowledgePipelineTests(unittest.TestCase):
             },
         }
         self.assertEqual(_filter_grounded_evidence(question,[curriculum,listing]),[listing])
-        self.assertIsNone(_format_program_offerings_answer(question,[curriculum]))
+        with patch("app.main.collection.get",return_value={"documents":[],"metadatas":[]}):
+            self.assertIsNone(_format_program_offerings_answer(question,[curriculum]))
+
+    def test_program_listing_parser_handles_tab_prefixed_table_rows(self):
+        question="What courses does PCCOE offer?"
+        url="https://www.pccoepune.com/courses-for-study.php"
+        text="""B. Tech | UNDER-GRADUATE PROGRAMMES (B. Tech) | INTAKE | TOTAL
+B. Tech | Mechanical Engineering | 180 | 960
+B. Tech | Computer Engineering | 240
+M. Tech | POST-GRADUATE ENGINEERING PROGRAMMES (M. Tech) | INTAKE | TOTAL
+M. Tech | Masters in Computer Engineering | 18 | 108
+MCA | OTHER POST-GRADUATE PROGRAMMES | INTAKE | TOTAL
+MCA | Master in Computer Application (MCA) | 60 | 60
+PhD | PhD Research Centre
+PhD | Computer Engineering
+PhD | Electronics and Telecom Engg.
+B. Voc | B. Voc | INTAKE | TOTAL
+B. Voc | Internet of Things | 30 | 180"""
+        hit={
+            "text":text,
+            "metadata":{
+                "title":"PCCOE Courses for Study","url":url,"source_key":url,
+                "source_id":url,"chunk":0,"category":"Programs and departments",
+                "department":"Institution-wide","type":"HTML",
+            },
+            "rank_score":0.8,"score":0.8,
+        }
+        with patch("app.main.collection.get",return_value={"documents":[],"metadatas":[]}):
+            result=_format_program_offerings_answer(question,[hit])
+        self.assertIsNotNone(result)
+        message,_=result
+        self.assertIn("Mechanical Engineering",message)
+        self.assertIn("Masters in Computer Engineering",message)
+        self.assertIn("Master in Computer Application (MCA)",message)
+        self.assertIn("**Doctoral research centres**",message)
+        self.assertIn("Electronics and Telecom Engg",message)
+        self.assertIn("Internet of Things",message)
 
     def test_program_query_expands_the_entire_official_listing_source(self):
         question="What courses does PCCOE offer?"
@@ -387,10 +1271,13 @@ class KnowledgePipelineTests(unittest.TestCase):
             "text":"POST-GRADUATE PROGRAMMES | INTAKE | TOTAL\nApplied Systems | 18 | 18",
             "metadata":{**base["metadata"],"chunk":1},
         }
-        with patch("app.agent.collection.get",return_value={
-            "documents":[base["text"],expanded_chunk["text"]],
-            "metadatas":[base["metadata"],expanded_chunk["metadata"]],
-        }):
+        with patch(
+            "app.agent.search_source",
+            return_value=[
+                {"text":base["text"],"metadata":base["metadata"],"score":0.8},
+                {"text":expanded_chunk["text"],"metadata":expanded_chunk["metadata"],"score":0.7},
+            ],
+        ):
             expanded=PCCOEKnowledgeAgent()._expand_relevant_sources(question,[unrelated,base])
         self.assertIn(expanded_chunk["text"],[hit["text"] for hit in expanded])
         self.assertFalse(any("Course Structure" in hit["metadata"].get("title","") for hit in expanded))
@@ -468,7 +1355,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(analyze_query(question)["topic"],"academic_policy")
         self.assertIsNone(clarify_if_underspecified(question))
 
-    def test_english_answer_skips_model_planner_for_latency(self):
+    def test_answer_skips_model_planner_when_no_provider_is_configured(self):
         with patch.object(settings,"llm_provider","mock"), \
              patch("app.main._model_query_plan") as planner, \
              patch("app.main.knowledge_agent.retrieve",return_value=[]) as retrieve, \
@@ -478,18 +1365,19 @@ class KnowledgePipelineTests(unittest.TestCase):
         retrieve.assert_called_once()
         self.assertFalse(retrieve.call_args.kwargs["use_planner"])
 
-    def test_configured_model_plans_short_ambiguous_and_multipart_questions(self):
+    def test_configured_model_plans_queries_without_keyword_or_length_gates(self):
         for question in (
             "Who is Mira Sen?",
             "Civil department head",
             "AI ML syllabus",
             "PCCOE B.Tech annual fee for 2026",
+            "How does the innovation lab reserve equipment?",
+            "Tell me about peer mentoring outcomes and application steps",
+            "Civil B.Tech third year syllabus for academic regulation 2023 full curriculum structure",
         ):
             with self.subTest(question=question):
                 self.assertTrue(_needs_model_query_plan(question))
-        self.assertFalse(_needs_model_query_plan(
-            "Civil B.Tech third year syllabus for academic regulation 2023 full curriculum structure"
-        ))
+        self.assertFalse(_needs_model_query_plan(""))
         self.assertTrue(_needs_model_query_plan(
             "What about it?",
             [{"role":"user","content":"What are PCCOE's admission rules?"}],
@@ -499,7 +1387,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "Compare the fees and admission rules for both programs, including all categories and deadlines and the required documents",
         ))
 
-    def test_detailed_question_defers_planner_until_retrieval_needs_it(self):
+    def test_configured_model_plans_detailed_question_before_retrieval(self):
         question="Civil B.Tech third year syllabus for academic regulation 2023 full curriculum structure"
         hit={
             "text":"Civil Engineering B.Tech third year syllabus curriculum structure for academic regulation 2023.",
@@ -512,13 +1400,13 @@ class KnowledgePipelineTests(unittest.TestCase):
         with patch.object(settings,"llm_provider","groq"), \
              patch.object(settings,"groq_api_key","unit-test-key"), \
              patch("app.agent.search",return_value=[hit]), \
-             patch("app.agent._model_query_variants") as planner, \
+             patch("app.agent._model_query_variants",return_value=("Civil B.Tech academic regulation 2023 syllabus",)) as planner, \
              patch("app.agent.PCCOEKnowledgeAgent._expand_relevant_sources",return_value=[hit]):
             result=PCCOEKnowledgeAgent().retrieve(question,use_planner=True)
         self.assertEqual(result,[hit])
-        planner.assert_not_called()
+        planner.assert_called_once_with(question,"")
 
-    def test_weak_initial_retrieval_still_invokes_runtime_planner_lazily(self):
+    def test_weak_retrieval_uses_one_bounded_plan_without_serial_replanning(self):
         question="Civil B.Tech third year syllabus for academic regulation 2023 full curriculum structure"
         weak_hit={
             "text":"A broad academic document without the requested syllabus detail.",
@@ -528,11 +1416,13 @@ class KnowledgePipelineTests(unittest.TestCase):
         with patch.object(settings,"llm_provider","groq"), \
              patch.object(settings,"groq_api_key","unit-test-key"), \
              patch("app.agent.search",return_value=[weak_hit]) as search_calls, \
-             patch("app.agent._model_query_variants",return_value=("Civil B.Tech third year syllabus curriculum structure",)) as planner, \
+             patch("app.agent._model_query_variants",return_value=(
+                 "Civil B.Tech third year syllabus curriculum structure",
+             )) as planner, \
              patch("app.agent.PCCOEKnowledgeAgent._expand_relevant_sources",side_effect=lambda _question,hits:hits):
             result=PCCOEKnowledgeAgent().retrieve(question,use_planner=True)
-        planner.assert_called_once()
-        self.assertGreaterEqual(search_calls.call_count,2)
+        planner.assert_called_once_with(question,"")
+        self.assertGreaterEqual(search_calls.call_count,3)
         self.assertTrue(result)
 
     def test_startup_keeps_persistent_crawl_resume_enabled(self):
@@ -546,6 +1436,26 @@ class KnowledgePipelineTests(unittest.TestCase):
         recover.assert_called_once_with()
         needs_crawl.assert_called_once_with()
         create_task.assert_called_once_with("crawl task")
+
+    def test_persistent_startup_schedules_background_refresh(self):
+        from app.main import start_scheduler
+        import app.crawler as crawler_module
+        with patch.object(settings,"source_storage_mode","persistent"), \
+             patch.object(settings,"crawl_mode","persistent"), \
+             patch.object(settings,"crawl_interval_hours",24), \
+             patch("app.main.crawler.needs_startup_crawl",return_value=False), \
+             patch("app.main.scheduler") as scheduler:
+            scheduler.running=False
+            asyncio.run(start_scheduler())
+        scheduler.add_job.assert_called_once_with(
+            crawler_module.crawl,
+            "interval",
+            hours=24,
+            id="pccoe-sync",
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.start.assert_called_once_with()
 
     def test_short_name_without_configured_provider_keeps_existing_retrieval_fallback(self):
         question="Who is Mira Sen?"
@@ -799,7 +1709,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertNotIn("currently scheduled",message.lower())
         self.assertEqual(len(source_references(used)),2)
 
-    def test_calendar_discovery_queues_only_matching_configured_pdf(self):
+    def test_calendar_discovery_uses_index_without_scheduling_query_refreshes(self):
         index="https://www.pccoepune.com/academic-calendar.php"
         matching="https://www.pccoepune.com/pdf/calendar/Academic-Calendar-B.Tech-2037-38.pdf"
         page=(
@@ -814,9 +1724,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             collection.get.return_value={"documents":[page]}
             urls=_refresh_official_academic_calendars("B.Tech academic calendar 2037–2038")
         self.assertEqual(urls,[matching])
-        queue_refresh.assert_called_once_with(
-            [index,matching],"B.Tech academic calendar 2037–2038",limit=5,timeout=8
-        )
+        queue_refresh.assert_not_called()
 
     def test_calendar_question_uses_calendar_discovery_and_abstains_without_evidence(self):
         question="Give me the academic calendar for 2037–2038"
@@ -844,7 +1752,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(docs[0][1]["extraction"],"rapidocr-ocr")
         self.assertGreater(len(docs[0][0]),80)
 
-    def test_timetable_refresh_queues_only_matching_official_pdf(self):
+    def test_timetable_discovery_uses_index_without_scheduling_query_refreshes(self):
         question="FY B.Tech exam pattern Sem-II 2023-24"
         page="Link: View | https://www.pccoepune.com/pdf/timetable/2023-24/Time Table ETE FY B.Tech Sem-II Pattern 2023-24.pdf\n"
         collection=Mock()
@@ -854,10 +1762,101 @@ class KnowledgePipelineTests(unittest.TestCase):
              patch("app.main.crawler.safe_url",return_value=True), \
              patch("app.main.collection",collection):
             self.assertEqual(_refresh_official_exam_timetables(question),[selected])
-        queue_refresh.assert_called_once_with(
-            ["https://www.pccoepune.com/timetable-examinations.php",selected],
-            question,limit=5,timeout=8,
-        )
+        queue_refresh.assert_not_called()
+
+    def test_live_timetable_refresh_reads_volatile_index_and_pdf_cache(self):
+        question="Exam timetable for Computer Engineering Semester VII, academic year 2026-2027"
+        index_url="https://www.pccoepune.com/timetable-examinations.php"
+        computer_url="https://www.pccoepune.com/pdf/timetable/2026-27/Time Table SA - Final Year B.Tech Sem-VII Computer Engineering.pdf"
+        regional_url="https://www.pccoepune.com/pdf/timetable/2026-27/Time Table SA - Final Year B.Tech Sem-VII Computer Engineering - Regional.pdf"
+        aiml_url="https://www.pccoepune.com/pdf/timetable/2026-27/Time Table SA - Final Year B.Tech Sem-VII Computer Science & Engineering (AI&ML).pdf"
+        civil_url="https://www.pccoepune.com/pdf/timetable/2026-27/Time Table SA - Final Year B.Tech Sem-VII Civil Engineering.pdf"
+        page={
+            "text":"\n".join((
+                f"Link: View | {computer_url}",
+                f"Link: View | {regional_url}",
+                f"Link: View | {aiml_url}",
+                f"Link: View | {civil_url}",
+            )),
+            "metadata":{"title":"PCCOE Examination Timetables","url":index_url},
+        }
+        documents={
+            computer_url:[{
+                "text":"Semester VII Computer Engineering timetable. 18/11/2026 Distributed Systems.",
+                "metadata":{"title":"Computer Engineering Sem-VII timetable","url":computer_url,"source_key":computer_url,"type":"PDF"},
+            }],
+            regional_url:[{
+                "text":"Semester VII Computer Engineering Regional timetable. 18/11/2026 Distributed Systems.",
+                "metadata":{"title":"Computer Engineering Regional Sem-VII timetable","url":regional_url,"source_key":regional_url,"type":"PDF"},
+            }],
+        }
+        def cached_source(url):
+            return [page] if url==index_url else documents.get(url,[])
+
+        with patch.object(settings,"source_storage_mode","memory"), \
+             patch("app.main.crawler.discard_live_source"), \
+             patch("app.main.crawler.refresh_live_source",return_value=1) as refresh, \
+             patch("app.main.crawler.cached_source_hits",side_effect=cached_source), \
+             patch("app.main.crawler.safe_url",return_value=True), \
+             patch("app.main.collection.get") as persistent_read:
+            urls=_refresh_official_exam_timetables(question)
+            evidence=_exam_timetable_evidence(urls,question)
+
+        self.assertEqual(set(urls),{computer_url,regional_url})
+        self.assertEqual({hit["metadata"]["url"] for hit in evidence},{computer_url,regional_url})
+        self.assertEqual(refresh.call_count,3)
+        persistent_read.assert_not_called()
+
+    def test_clarified_exam_timetable_uses_direct_pdf_evidence(self):
+        question="7th semester and 2026-2027"
+        history=[
+            {"role":"user","content":"Exam timetable"},
+            {"role":"assistant","content":"Which semester and academic year (and program, if relevant) do you need the exam timetable for?"},
+            {"role":"user","content":"7th sem computer 2027"},
+            {"role":"assistant","content":"Please specify the semester and academic year for the Computer Engineering exam timetable."},
+        ]
+        url="https://www.pccoepune.com/pdf/timetable/2026-27/Time Table SA - Final Year B.Tech Sem-VII Computer Engineering.pdf"
+        hit={
+            "text":"Exam timetable, Semester VII Computer Engineering, 2026-2027. Subject ABC701: Distributed Systems. Exam date: 18 November 2026. Time: 10:00 AM.",
+            "metadata":{"title":"B.Tech Sem-VII Computer Engineering timetable 2026-27","url":url,"page":1,"category":"Examinations","chunk":0,"source_id":url},
+            "score":0.9,"rank_score":0.9,"coverage":0.8,"line_coverage":0.8,
+        }
+        sources=[{"id":"[1]","title":"B.Tech Sem-VII Computer Engineering timetable 2026-27","url":url}]
+        with patch.object(settings,"source_storage_mode","memory"), \
+             patch.object(settings,"llm_provider","mock"), \
+             patch("app.main._refresh_official_exam_timetables",return_value=[url]), \
+             patch("app.main.knowledge_agent.retrieve",return_value=[]), \
+             patch("app.main.search",return_value=[]), \
+             patch("app.main._exam_timetable_evidence",return_value=[hit]), \
+             patch("app.main._refresh_retrieved_sources"), \
+             patch("app.main._compose_grounded_answer",return_value=("ABC701: Distributed Systems, 18 November 2026 at 10:00 AM. [1]",sources,"model")) as compose:
+            result=answer(question,history)
+
+        self.assertIn("ABC701",result["answer"])
+        self.assertEqual(result["sources"],sources)
+        self.assertIn(hit,compose.call_args.args[1])
+
+    def test_timetable_extractive_fallback_uses_only_schedule_dates(self):
+        question="Exam timetable for Computer Engineering Semester VII, academic year 2026-2027"
+        url="https://www.pccoepune.com/pdf/timetable/2026-27/Time%20Table%20SA%20Computer%20Engineering.pdf"
+        hit={
+            "text":"Date: 14/10/2026\nAcademic Year: 2026-27\nDepartment of Computer Engineering\nDate & Day\nTime\nCourse Name & Course Code\n02:00 PM to 03:00 PM Distributed Systems [BCE27PC01]\n18/11/2026\nWednesday\n02:00 PM to 04:00 PM Cloud Computing [BCE7418]\n20/11/2026\nFriday",
+            "metadata":{"title":"Computer Engineering Semester VII timetable 2026-27","url":url,"page":1,"category":"Examinations","type":"PDF","academic_year":"2026-2027"},
+            "score":0.9,"rank_score":0.9,
+        }
+        with patch.object(settings,"llm_provider","mock"), \
+             patch.object(settings,"gemini_api_key",""), \
+             patch.object(settings,"groq_api_key",""):
+            answer_text,references,generation=_compose_grounded_answer(
+                question,[hit],extracted_context="Extract only supported timetable facts."
+            )
+
+        self.assertIn("18 November 2026",answer_text)
+        self.assertIn("20 November 2026",answer_text)
+        self.assertNotIn("14 October 2026",answer_text)
+        self.assertIn("[1]",answer_text)
+        self.assertEqual(len(references),1)
+        self.assertEqual(generation,"extractive-timetable-summary")
 
     def test_exam_pattern_answer_uses_refreshed_pdf_evidence_and_citations(self):
         question="FY B.Tech exam pattern Sem-I 2023-24"
@@ -938,6 +1937,8 @@ class KnowledgePipelineTests(unittest.TestCase):
             {"text":"iii. A student who has not attended the minimum 75% of conducted classes shall be declared Detained and shall not be permitted to attend the SA.","metadata":{"title":"B.Tech-R&R-V2.4.pdf","url":url,"page":12,"category":"Admissions","chunk":1},"rank_score":0.2,"score":0.2,"coverage":0.01,"line_coverage":0.01},
         ]
         with patch.object(settings,"llm_provider","mock"), \
+             patch.object(settings,"source_storage_mode","persistent"), \
+             patch.object(settings,"crawl_mode","persistent"), \
              patch("app.main._model_query_plan",return_value=((),None,False)), \
              patch("app.main.knowledge_agent.retrieve",return_value=hits), \
              patch("app.main._refresh_retrieved_sources"):
@@ -1581,14 +2582,19 @@ class KnowledgePipelineTests(unittest.TestCase):
         }
         with patch.object(settings,"llm_provider","groq"), \
              patch.object(settings,"groq_api_key","unit-test-key"), \
-             patch("app.main._model_query_plan",return_value=((),None,True)), \
+             patch("app.main._model_query_plan",return_value=(
+                 ("students submit enrollment verification",),None,True
+             )), \
              patch("app.main.knowledge_agent.retrieve",side_effect=[[unrelated],[hit]]) as retrieve, \
              patch("app.main._refresh_retrieved_sources"), \
              patch("app.main._live_web_answer",return_value=None), \
              patch("app.main._compose_grounded_answer",return_value=("Registration verification is available by request. [1]",source,"model")):
             result=answer(question)
         self.assertEqual(retrieve.call_count,2)
-        self.assertTrue(retrieve.call_args.kwargs["force_planner"])
+        self.assertEqual(
+            retrieve.call_args.kwargs["query_variants"],
+            ("students submit enrollment verification",),
+        )
         self.assertIn("Registration verification",result["answer"])
         self.assertEqual(result["sources"],source)
 
@@ -1633,6 +2639,8 @@ class KnowledgePipelineTests(unittest.TestCase):
             hit(14,"6.7 Detention: A student shall be declared as Detained and shall not be permitted to attend the SA and Practical/Oral Exams if the student has not attended minimum 75% of all conducted classes."),
         ]
         with patch.object(settings,"llm_provider","mock"), \
+             patch.object(settings,"source_storage_mode","persistent"), \
+             patch.object(settings,"crawl_mode","persistent"), \
              patch("app.main.knowledge_agent.retrieve",return_value=hits), \
              patch("app.main._refresh_retrieved_sources"):
             result=answer("what is criteria for attendence")
@@ -1677,8 +2685,11 @@ class KnowledgePipelineTests(unittest.TestCase):
         attendance={"text":"6.3 Attendance Requirement: Minimum attendance is 75% in each course.","metadata":metadata,"rank_score":0.6,"score":0.6,"line_coverage":0.6}
         detention="6.7 Detention: A student below 75% attendance shall be detained and not permitted to attend the SA and Practical/Oral Exams."
         detention_metadata={**metadata,"chunk":1}
-        stored={"ids":["attendance","detention"],"documents":[attendance["text"],detention],"metadatas":[metadata,detention_metadata]}
-        with patch("app.agent.collection.get",return_value=stored):
+        stored=[
+            {"text":attendance["text"],"metadata":metadata,"score":0.8},
+            {"text":detention,"metadata":detention_metadata,"score":0.75},
+        ]
+        with patch("app.agent.search_source",return_value=stored):
             expanded=PCCOEKnowledgeAgent()._expand_relevant_sources(question,[attendance])
         self.assertTrue(any("detained" in hit["text"].lower() for hit in expanded))
 
@@ -1694,6 +2705,166 @@ class KnowledgePipelineTests(unittest.TestCase):
             PCCOEKnowledgeAgent().retrieve(question,limit=5)
         self.assertIn(question,queries)
         self.assertTrue(any("backlog" in query and "progression" in query for query in queries))
+
+    def test_live_fallback_uses_planner_terms_without_topic_whitelists(self):
+        question="what if i failed in one subject what should i do give me steps"
+        candidates=_fallback_live_source_urls(
+            question,
+            search_hints=("PCCOE undergraduate rules and regulations failed subject progression",),
+        )
+
+        self.assertIn("https://www.pccoepune.com/rules-and-regulations.php",candidates)
+
+    def test_live_fallback_uses_query_relevance_and_department_scope(self):
+        computer="https://computer.pccoepune.com/placements"
+        it="https://it.pccoepune.com/placements"
+        aiml="https://aiml.pccoepune.com/placements"
+        collegewide="https://www.pccoepune.com/placement-statistics.php"
+        unrelated="https://computer.pccoepune.com/faculty-profile"
+        with patch("app.main.crawler._seed_urls",return_value=[
+            computer,it,aiml,collegewide,unrelated,
+        ]):
+            candidates=_fallback_live_source_urls(
+                "What placements are available for CS?",
+                limit=10,
+            )
+
+        self.assertEqual(resolve_department("What placements are available for CS?")[1],"Computer Engineering")
+        self.assertIn(computer,candidates)
+        self.assertIn(collegewide,candidates)
+        self.assertNotIn(it,candidates)
+        self.assertNotIn(aiml,candidates)
+        self.assertNotIn(unrelated,candidates)
+
+    def test_live_discovery_rejects_other_department_candidates(self):
+        from app.main import _live_candidate_matches_scope
+        intent=analyze_query("What are CSE placements?")
+
+        self.assertEqual(intent["department"],"Computer Engineering")
+        self.assertTrue(_live_candidate_matches_scope(
+            "https://computer.pccoepune.com/placements","Computer placements",intent,
+        ))
+        self.assertTrue(_live_candidate_matches_scope(
+            "https://www.pccoepune.com/placement-statistics.php","PCCOE placements",intent,
+        ))
+        self.assertFalse(_live_candidate_matches_scope(
+            "https://it.pccoepune.com/placements","IT placements",intent,
+        ))
+
+    def test_live_candidate_ranker_uses_query_department_and_freshness(self):
+        from app.main import _rank_live_candidates
+        question="B.Tech Computer Engineering placements for 2026-27"
+        intent=analyze_query(question)
+        current=(
+            "https://computer.pccoepune.com/placements",
+            "B.Tech Computer Engineering Placement Results 2026-27",
+        )
+        generic_old=(
+            "https://www.pccoepune.com/placement-statistics.php",
+            "PCCOE B.Tech Placement Statistics 2025-26",
+        )
+        wrong_program=(
+            "https://www.pccoepune.com/mca-placement.php",
+            "MCA Placement Information",
+        )
+
+        ranked=_rank_live_candidates(
+            [generic_old,wrong_program,current],
+            question,
+            intent,
+            {
+                current[0]:{"score":0.65,"fresh":True,"fetched_at":"2026-11-29T00:00:00+00:00"},
+                generic_old[0]:{"score":0.8,"fresh":False,"fetched_at":"2025-01-01T00:00:00+00:00"},
+            },
+        )
+
+        self.assertEqual(ranked[0],current)
+        self.assertIn(generic_old,ranked)
+        self.assertLess(ranked.index(current),ranked.index(wrong_program))
+
+    def test_live_candidate_ranker_handles_unclassified_student_questions(self):
+        from app.main import _rank_live_candidates
+        question="How does peer mentoring connect students with project outcomes?"
+        relevant=(
+            "https://www.pccoepune.com/student-peer-mentoring",
+            "Peer mentoring and student project outcomes",
+        )
+        adjacent=(
+            "https://www.pccoepune.com/student-facilities",
+            "Student facilities and campus services",
+        )
+
+        ranked=_rank_live_candidates(
+            [adjacent,relevant],
+            question,
+            analyze_query(question),
+            search_hints=("peer mentoring projects and student outcomes",),
+        )
+
+        self.assertEqual(ranked[0],relevant)
+
+    def test_live_web_answer_passes_planner_hints_and_local_evidence(self):
+        from app import main as main_module
+        question="How does the innovation lab reserve equipment?"
+        evidence=[{
+            "text":"The official lab page describes equipment booking.",
+            "metadata":{"url":"https://www.pccoepune.com/labs"},
+        }]
+        hints=("innovation laboratory equipment reservation procedure",)
+        with patch("app.main.crawler.is_memory_source_mode",return_value=True), \
+             patch("app.main._dynamic_pccoe_rag",return_value={"answer":"searched"}) as dynamic:
+            result=main_module._live_web_answer(
+                question,
+                [],
+                evidence_hits=evidence,
+                search_hints=hints,
+            )
+
+        self.assertEqual(result,{"answer":"searched"})
+        dynamic.assert_called_once_with(
+            question,
+            [],
+            evidence_hits=evidence,
+            search_hints=hints,
+        )
+
+    def test_live_refresh_ignores_other_departments_without_topic_whitelists(self):
+        from app.main import _filter_live_source_hits
+        question="Computer Engineering placements"
+
+        def hit(url,title,department,category):
+            return {
+                "text":title,
+                "metadata":{
+                    "url":url,"source_key":url,"title":title,
+                    "department":department,"category":category,
+                },
+                "rank_score":0.9,
+            }
+
+        computer=hit(
+            "https://computer.pccoepune.com/placements",
+            "Computer Engineering placements","Computer Engineering","Placements and careers",
+        )
+        collegewide=hit(
+            "https://www.pccoepune.com/placement-statistics.php",
+            "PCCOE placements","Institution-wide","Placements and careers",
+        )
+        other_department=hit(
+            "https://it.pccoepune.com/placements",
+            "IT placements","Information Technology","Placements and careers",
+        )
+        wrong_topic=hit(
+            "https://computer.pccoepune.com/faculty-profile",
+            "Computer Engineering faculty","Computer Engineering","Faculty and official contacts",
+        )
+
+        selected=_filter_live_source_hits(
+            question,[other_department,wrong_topic,collegewide,computer],
+        )
+
+        self.assertEqual(set(map(id,selected)),{id(wrong_topic),id(collegewide),id(computer)})
+        self.assertNotIn(other_department,selected)
 
     def test_failed_subject_question_does_not_return_syllabus_scope_clarification(self):
         question="what if i fail in one subject at semester exams"
@@ -1720,9 +2891,10 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "rank_score":0.8,"score":0.8,"coverage":0.8,"line_coverage":0.8,
             }
         hits=[
-            hit(25,"To pass the Theory Subject head the student must earn a minimum of 40 percent marks in SA and 40 percent average marks (FA+ SA). The failing student can repeat the SA to pass the head in the same semester."),
+            hit(25,"To pass the Theory Subject head, the student must earn a minimum of 40 percent marks in SA and 40 percent average marks (FA+ SA) for Regulations 2021/2023. For Regulations 2026, students need minimum 40 percent marks in FA and 40 percent marks in SA (Independent passing). The failing student can repeat the SA to pass the head in the same semester and the FA marks will be retained as it is."),
             hit(23,"If a student fails in the Summer Examination, then he/she may Reregister with FA again or he/she may Reappear with his/her existing FA performance (Latest FA will be considered)."),
             hit(26,"Students failed in re-examination (Re-SA) can continue their FA just by appearing for SA (Reappear) or apply for FA betterment (Re-Registration). If students have applied for FA betterment, they need to attend classes and perform their FA and appear for the SA."),
+            hit(27,"Students failed in re-examination need to reappear for the course/s by paying applicable fees in the Summer Examination, if offered by the Department or reappear/re-register by paying applicable fees in respective semester (Odd and Even) of next academic year."),
         ]
         with patch.object(settings,"llm_provider","mock"), \
              patch("app.main.knowledge_agent.retrieve",return_value=hits), \
@@ -1731,10 +2903,15 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(result["generation"],"structured-pccoe-policy")
         self.assertIn("repeat the SA in the same semester",result["answer"])
         self.assertIn("latest FA is considered",result["answer"])
-        self.assertIn("reappearing for SA with the existing FA",result["answer"])
+        self.assertIn("Regulations 2021/2023",result["answer"])
+        self.assertIn("Regulations 2026",result["answer"])
+        self.assertIn("independent passing",result["answer"])
+        self.assertIn("Reappear for SA with your existing FA",result["answer"])
+        self.assertIn("pay the applicable fee for the Summer Examination",result["answer"])
         self.assertIn("do not establish whether a failed subject affects promotion",result["answer"])
         self.assertNotIn("usually",result["answer"])
-        self.assertEqual(len(result["sources"]),3)
+        self.assertEqual(len(result["sources"]),4)
+        self.assertTrue(all(source["title"]=="B.Tech-R&R-V2.3" for source in result["sources"]))
 
     def test_failed_subject_answer_uses_reexam_evidence_without_guessing_promotion_rule(self):
         question="what if i fail in one subject at semester exams"
@@ -1748,8 +2925,9 @@ class KnowledgePipelineTests(unittest.TestCase):
              patch("app.main._model_query_plan",return_value=((),None,False)), \
              patch("app.main.knowledge_agent.retrieve",return_value=[hit]), \
              patch("app.main._refresh_retrieved_sources"), \
-             patch("app.main._live_web_answer",return_value=None):
+             patch("app.main._live_web_answer",return_value=None) as live_lookup:
             result=answer(question)
+        live_lookup.assert_called_once()
         self.assertEqual(result["generation"],"insufficient-pccoe-progression-evidence")
         self.assertIn("lists a re-exam for failed students",result["answer"])
         self.assertIn("does not establish the semester-promotion rule",result["answer"])
@@ -1764,6 +2942,22 @@ class KnowledgePipelineTests(unittest.TestCase):
             PCCOEKnowledgeAgent().retrieve("What is the PCCOE admission process specifically for B Tech?",limit=5)
         self.assertTrue(any("eligibility CAP round required documents" in query for query in queries))
         self.assertIn("PCCOE first year B.Tech CAP admission process seat acceptance ERP admission form eligibility",queries)
+
+    def test_fee_query_that_mentions_admission_skips_unrelated_admission_rewrites(self):
+        queries=[]
+        def fake_search(query,limit=5):
+            queries.append(query)
+            return []
+        with patch.object(settings,"llm_provider","mock"), patch("app.agent.search",side_effect=fake_search):
+            PCCOEKnowledgeAgent().retrieve("PCCOE B.Tech annual fee structure admission",limit=5)
+        self.assertNotIn(
+            "PCCOE first year B.Tech CAP admission process seat acceptance ERP admission form eligibility",
+            queries,
+        )
+        self.assertNotIn(
+            "PCCOE B.Tech institute level and against CAP admission process",
+            queries,
+        )
 
     def test_course_syllabus_retrieval_adds_program_and_department_search(self):
         queries=[]
@@ -2107,6 +3301,8 @@ BET25MDxx MDM MDM3 3 _ _ 3 3 _ _ 1 20 20 60 _ _ _ 100"""
             "https://www.pccoepune.com/admission.php?program=btech",
             "https://www.pccoepune.com/pdf/mechanical-faculty.pdf",
             "https://www.pccoepune.com/data/faculty.json",
+            "https://www.pccoepune.com/documents/guide.txt",
+            "https://www.pccoepune.com/documents/rules.md",
         ):
             self.assertTrue(_crawlable_url(url),url)
 
@@ -2586,6 +3782,9 @@ BET25MDxx MDM MDM3 3 _ _ 3 3 _ _ 1 20 20 60 _ _ _ 100"""
         self.assertIn("Student support services | Columns: Service | Day | Hours",text)
         self.assertIn("Service: Reading room",text)
         self.assertIn("Hours: 08:00 to 18:00",text)
+        self.assertEqual(extracted[0][1]["type"],"DOCX")
+        self.assertEqual(extracted[0][1]["parsing_status"],"parsed")
+        self.assertIn("fetched_at",extracted[0][1])
 
     def test_xlsx_and_csv_rows_retain_headers_and_zero_amounts(self):
         from openpyxl import Workbook
@@ -2597,12 +3796,15 @@ BET25MDxx MDM MDM3 3 _ _ 3 3 _ _ 1 20 20 60 _ _ _ 100"""
         sheet.append(["Application processing","2034-2035",0])
         payload=BytesIO()
         workbook.save(payload)
-        xlsx=extract("charges.xlsx",payload.getvalue(),"https://www.pccoepune.com/charges.xlsx")[0][0]
+        xlsx_doc=extract("charges.xlsx",payload.getvalue(),"https://www.pccoepune.com/charges.xlsx")[0]
+        xlsx=xlsx_doc[0]
         csv=extract("charges.csv",b"Service,Academic year,Amount\nApplication processing,2034-2035,0\n")[0][0]
         for text in (xlsx,csv):
             self.assertIn("Service: Application processing",text)
             self.assertIn("Academic year: 2034-2035",text)
             self.assertIn("Amount: 0",text)
+        self.assertEqual(xlsx_doc[1]["sheet"],"Service charges")
+        self.assertEqual(xlsx_doc[1]["parsing_status"],"parsed")
 
     def test_pptx_table_rows_retain_slide_and_column_context(self):
         from pptx import Presentation
@@ -2618,10 +3820,66 @@ BET25MDxx MDM MDM3 3 _ _ 3 3 _ _ 1 20 20 60 _ _ _ 100"""
             cell.text=value
         payload=BytesIO()
         presentation.save(payload)
-        text=extract("services.pptx",payload.getvalue(),"https://www.pccoepune.com/services.pptx")[0][0]
+        slide_doc=extract("services.pptx",payload.getvalue(),"https://www.pccoepune.com/services.pptx")[0]
+        text=slide_doc[0]
         self.assertIn("Student support services",text)
         self.assertIn("Service: Counselling centre",text)
         self.assertIn("Availability: By appointment",text)
+        self.assertEqual(slide_doc[1]["slide"],1)
+        self.assertEqual(slide_doc[1]["parsing_status"],"parsed")
+
+    def test_source_citations_group_file_sections_and_keep_them_visible(self):
+        url="https://www.pccoepune.com/charges.xlsx"
+        hits=[
+            {
+                "text":"Sheet: Tuition\nService: Tuition fee | Amount: 100",
+                "metadata":{"title":"charges.xlsx","url":url,"type":"XLSX","sheet":"Tuition"},
+                "rank_score":0.9,
+            },
+            {
+                "text":"Sheet: Services\nService: Lab fee | Amount: 20",
+                "metadata":{"title":"charges.xlsx","url":url,"type":"XLSX","sheet":"Services"},
+                "rank_score":0.8,
+            },
+        ]
+        compact=_compact_evidence(hits,max_sources=2)
+        references=source_references(compact)
+        self.assertEqual(len(compact),2)
+        self.assertEqual(len(references),1)
+        self.assertEqual(
+            references[0]["sections"],
+            ["Sheet: Services","Sheet: Tuition"],
+        )
+        ocr_url="https://www.pccoepune.com/scanned-rules.pdf"
+        ocr_reference=source_references([{
+            "text":"Pages 1-4\nVerified extracted document text",
+            "metadata":{
+                "title":"scanned-rules.pdf","url":ocr_url,"type":"PDF",
+                "page_start":1,"page_end":5,"page_ranges":"1-4,5-5",
+            },
+            "rank_score":0.9,
+        }])
+        self.assertEqual(ocr_reference[0]["sections"],["PDF pages 1-4, 5-5"])
+
+    def test_source_expansion_queries_only_a_bounded_subset_of_one_source(self):
+        from app.store import search_source
+        url="https://www.pccoepune.com/large-rules.pdf"
+        metadata={"url":url,"source_key":url,"title":"large-rules.pdf","page":4}
+        result_data={
+            "ids":[["chunk-4"]],
+            "documents":[["Relevant rule text"]],
+            "metadatas":[[metadata]],
+            "distances":[[0.2]],
+        }
+        with patch("app.store.collection.query",return_value=result_data) as query:
+            hits=search_source("relevant rule",url,limit=12)
+        query.assert_called_once_with(
+            query_texts=["relevant rule"],
+            where={"source_key":url},
+            n_results=12,
+            include=["documents","metadatas","distances"],
+        )
+        self.assertEqual([hit["text"] for hit in hits],["Relevant rule text"])
 
     def test_pdf_pages_are_independently_indexed_with_citable_page_numbers(self):
         from app.ingest import extract
@@ -2645,6 +3903,23 @@ BET25MDxx MDM MDM3 3 _ _ 3 3 _ _ 1 20 20 60 _ _ _ 100"""
         self.assertEqual([source["url"] for source in sources],[
             url+"#page=1",url+"#page=2",
         ])
+
+    def test_pdf_page_and_ocr_limits_fail_explicitly(self):
+        from app.ingest import extract
+        class FakePage:
+            def extract_text(self,**_kwargs): return ""
+        class FakeReader:
+            def __init__(self,_): self.pages=[FakePage(),FakePage()]
+        with patch("app.ingest.PdfReader",FakeReader), \
+             patch.object(settings,"max_document_pages",1):
+            with self.assertRaisesRegex(RuntimeError,"configured limit is 1"):
+                extract("large.pdf",b"fake pdf")
+        with patch("app.ingest.PdfReader",FakeReader), \
+             patch("app.ingest._page_has_images",return_value=True), \
+             patch.object(settings,"max_document_pages",10), \
+             patch.object(settings,"max_ocr_pages",1):
+            with self.assertRaisesRegex(RuntimeError,"OCR requires 2 pages"):
+                extract("scanned.pdf",b"fake pdf")
 
     def test_comprehensive_extractive_answer_includes_details_across_chunks_with_citations(self):
         question="Give me a complete overview of student support services"
@@ -2852,6 +4127,9 @@ BCE25PE01 Program Elective 4 - 4 2 4 - 1 10 10 30 50 - 50 150
         self.assertEqual(classify_category("https://computer.pccoepune.com/syllabus","Computer Syllabus"),"Syllabus and curriculum")
         self.assertEqual(classify_category("https://www.computer.pccoepune.com/syllabus","Computer Engineering Syllabus","Admissions portal navigation"),"Syllabus and curriculum")
         self.assertEqual(infer_department("https://www.computer.pccoepune.com/syllabus"),"Computer Engineering")
+        self.assertEqual(infer_department(
+            "https://www.pccoepune.com/pdf/timetable/Time%20Table%20Computer%20Science%20%26%20Engineering%20(AI%26ML).pdf"
+        ),"Artificial Intelligence and Machine Learning")
         self.assertEqual(extract_academic_year("Syllabus 2025-26"),"2025-2026")
         self.assertIsNone(extract_academic_year("PCCOE Placement Stats 2025 - 61 LPA"))
 
@@ -3112,6 +4390,64 @@ BCE25PE01 Program Elective 4 - 4 2 4 - 1 10 10 30 50 - 50 150
         refresh.assert_called_once()
         cached.assert_called_once_with(url)
         indexed.assert_not_called()
+
+    def test_followup_contact_mail_uses_department_email_not_generic_site_email(self):
+        question="give me her contact mail"
+        history=[
+            {"role":"user","content":"Who is Rahul Pitale?"},
+            {"role":"assistant","content":"Rahul Pitale is listed on an official PCCOE faculty page."},
+        ]
+        url="https://computer.pccoepune.com/contact"
+        hit={
+            "text":"Contact Us\nGet our address, phone number, email, and directions.\n"
+                   "Link: pccoeadmin@gmail.com | mailto:pccoeadmin@gmail.com\n"
+                   "Contact details\n- computer_quries@pccoepune.org",
+            "metadata":{
+                "title":"Contact Us | PCCOE Computer Engineering Dept., Pune",
+                "url":url,
+                "source_key":url,
+                "category":"Faculty and official contacts",
+                "department":"Computer Engineering",
+                "type":"HTML",
+            },
+            "score":0.9,
+            "rank_score":0.9,
+        }
+        with patch("app.main._refresh_retrieved_sources"), \
+             patch("app.main.knowledge_agent.retrieve",return_value=[hit]) as retrieve:
+            result=answer(question,history)
+
+        self.assertEqual(result["generation"],"contact-email-department")
+        self.assertIn("Who is Rahul Pitale",retrieve.call_args.args[0])
+        self.assertIn("Rahul Pitale",result["answer"])
+        self.assertIn("computer_quries@pccoepune.org",result["answer"])
+        self.assertIn("not a personal email",result["answer"])
+        self.assertNotIn("pccoeadmin@gmail.com",result["answer"])
+        self.assertEqual(result["sources"][0]["url"],url)
+
+    def test_contact_email_returns_personal_address_when_listed_on_official_profile(self):
+        url="https://computer.pccoepune.com/faculty-profile"
+        hit={
+            "text":"Mr. Rahul R. Pitale\nDesignation | Assistant Professor\nEmail Id | rahul.pitale@pccoepune.org",
+            "metadata":{
+                "title":"Computer Engineering Faculty Profile",
+                "url":url,
+                "source_key":url,
+                "category":"Faculty and official contacts",
+                "department":"Computer Engineering",
+                "type":"HTML",
+            },
+            "rank_score":0.9,
+        }
+        result=_format_contact_email_answer(
+            "Who is Rahul Pitale? Follow-up: give his contact email",
+            [hit],
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result["generation"],"contact-email-profile")
+        self.assertIn("rahul.pitale@pccoepune.org",result["answer"])
+        self.assertEqual(result["sources"][0]["url"],url)
 
     def test_fee_formatter_separates_approved_fee_from_proposal(self):
         url="https://www.pccoepune.com/pdf/B.Tech-FRA-Fee-Proposal-2026-27.pdf"

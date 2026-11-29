@@ -1,12 +1,15 @@
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
 import os
 import re
+import sqlite3
 import socket
 import threading
 import time
+from email.message import Message
 from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -41,11 +44,38 @@ _live_source_cache_lock = threading.Lock()
 _LIVE_CACHE_TTL_SECONDS = 300
 _LIVE_CACHE_MAX_SOURCES = 64
 _LIVE_CACHE_MAX_CHUNKS = 8192
+_source_request_lock = threading.Lock()
+_source_request_times = {}
 _STATIC_ASSET_EXTENSIONS = {
     ".avif", ".bmp", ".css", ".eot", ".gif", ".ico", ".jpeg", ".jpg",
     ".js", ".map", ".mp3", ".mp4", ".ogg", ".otf", ".png", ".svg",
     ".ttf", ".webm", ".webp", ".woff", ".woff2",
 }
+_SUPPORTED_LINK_EXTENSIONS = {
+    ".php", ".html", ".htm", ".asp", ".aspx", ".jsp", ".pdf",
+    ".docx", ".pptx", ".xlsx", ".csv", ".txt", ".md", ".json", ".xml",
+}
+_FILE_TYPE_BY_EXTENSION = {
+    ".pdf": "PDF",
+    ".docx": "DOCX",
+    ".pptx": "PPTX",
+    ".xlsx": "XLSX",
+    ".csv": "CSV",
+    ".txt": "TXT",
+    ".md": "MD",
+}
+_FILE_TYPE_BY_MIME = {
+    "application/pdf": "PDF",
+    "application/x-pdf": "PDF",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "DOCX",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "PPTX",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "XLSX",
+    "text/csv": "CSV",
+    "application/csv": "CSV",
+    "text/plain": "TXT",
+    "text/markdown": "MD",
+}
+_EXTENSION_BY_FILE_TYPE = {value: key for key, value in _FILE_TYPE_BY_EXTENSION.items()}
 _PCCOE_PUNE_HOSTS = frozenset({
     "pccoepune.com",
     "www.pccoepune.com",
@@ -230,9 +260,11 @@ def status_snapshot():
                 "resumable": False,
                 "cached_sources": len(_live_source_cache),
                 "cached_chunks": sum(len(rows) for _, rows in _live_source_cache.values()),
+                "runtime_source_cache": _runtime_cache_status(),
             }
     saved = _read_json(_status_path)
-    if not isinstance(saved, dict): return dict(last_sync)
+    if not isinstance(saved, dict):
+        saved=dict(last_sync)
     try:
         stale = time.time() - _status_path.stat().st_mtime > 600
     except OSError:
@@ -241,12 +273,27 @@ def status_snapshot():
         saved["status"] = "interrupted"
         _write_json(_status_path, saved)
         last_sync.update(saved)
+    if settings.runtime_source_cache_enabled:
+        saved["runtime_source_cache"]=_runtime_cache_status()
+    saved["index_identity"]=_index_identity()
     return saved
 
-def _cache_live_documents(documents, query=None):
+def _runtime_cache_status():
+    if not settings.runtime_source_cache_enabled:
+        return {"enabled": False}
+    try:
+        from .runtime_source_cache import cache_status
+        return cache_status()
+    except (OSError, sqlite3.Error, RuntimeError):
+        logger.exception("Could not read runtime source cache status")
+        return {"status": "unavailable"}
+
+def _cache_live_documents(documents, query=None, persist=True):
     """Keep parsed live source chunks in a bounded, process-local cache."""
     grouped = {}
+    source_documents = {}
     query_terms = _terms(query or "")
+    fetched_at = datetime.now(timezone.utc).isoformat()
     for text, metadata in documents:
         normalized = "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
         if not normalized:
@@ -257,6 +304,12 @@ def _cache_live_documents(documents, query=None):
         source_url = canonical(url)
         source_key = metadata.get("source_key") or source_url
         source_id = metadata.get("source_id") or source_key
+        metadata = {
+            **metadata,
+            "fetched_at": metadata.get("fetched_at") or fetched_at,
+            "parsing_status": metadata.get("parsing_status") or "parsed",
+        }
+        source_documents.setdefault(source_url, []).append((normalized, metadata))
         chunks = _chunks(normalized)
         rows = grouped.setdefault(source_url, [])
         for index, chunk in enumerate(chunks):
@@ -270,6 +323,18 @@ def _cache_live_documents(documents, query=None):
             }
             relevance = len(query_terms & _terms(chunk)) / len(query_terms) if query_terms else 0.0
             rows.append((relevance, index, {"text": chunk, "metadata": chunk_metadata, "score": 0.0, "rank_score": 0.0, "volatile": True}))
+    for source_url, rows in grouped.items():
+        source_text = "\n\n".join(row["text"] for _, _, row in rows)
+        content_hash = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+        for _, _, row in rows:
+            row["metadata"]["content_hash"] = content_hash
+    if persist and settings.runtime_source_cache_enabled:
+        try:
+            from .runtime_source_cache import save_source
+            for source_url, docs in source_documents.items():
+                save_source(source_url, docs)
+        except (OSError, sqlite3.Error):
+            logger.exception("Could not persist parsed runtime PCCOE source")
     now = time.monotonic()
     stored_count = 0
     with _live_source_cache_lock:
@@ -293,22 +358,57 @@ def _cache_live_documents(documents, query=None):
                 _live_source_cache.pop(source_url, None)
     return stored_count
 
-def cached_source_hits(url):
+def cached_source_hits(url,query=None,limit=None):
     """Return fresh chunks for one URL, or an empty list after expiry."""
     try:
         source_url = canonical(url)
     except (TypeError, ValueError):
         return []
+    if limit is not None and limit<=0:
+        return []
     with _live_source_cache_lock:
         entry = _live_source_cache.get(source_url)
-        if not entry:
-            return []
-        expires_at, rows = entry
-        if expires_at <= time.monotonic():
+        if entry:
+            expires_at, rows = entry
+            if expires_at > time.monotonic():
+                _live_source_cache.move_to_end(source_url)
+                selected=rows
+                query_terms=_terms(query or "")
+                if query_terms:
+                    selected=sorted(
+                        rows,
+                        key=lambda row:(
+                            len(query_terms&_terms(
+                                row["text"]+" "+str(row["metadata"].get("title",""))
+                            ))
+                        ),
+                        reverse=True,
+                    )
+                if limit is not None:
+                    selected=selected[:limit]
+                return [{**row, "metadata": dict(row["metadata"])} for row in selected]
             _live_source_cache.pop(source_url, None)
-            return []
-        _live_source_cache.move_to_end(source_url)
-        return [{**row, "metadata": dict(row["metadata"])} for row in rows]
+    if not settings.runtime_source_cache_enabled:
+        return []
+    try:
+        from .runtime_source_cache import get_source
+        cached = get_source(source_url)
+    except (OSError, sqlite3.Error):
+        logger.exception("Could not read runtime PCCOE source cache")
+        return []
+    if cached:
+        if not is_memory_source_mode():
+            try:
+                for hit in cached:
+                    add_document(hit["text"],hit["metadata"])
+            except Exception:
+                logger.exception("Could not promote cached PCCOE source %s into the persistent index",source_url)
+        _cache_live_documents(
+            [(hit["text"], hit["metadata"]) for hit in cached],
+            persist=False,
+        )
+        return cached_source_hits(source_url,query=query,limit=limit)
+    return []
 
 def discard_live_source(url):
     """Drop one public source from the volatile cache before a forced refresh."""
@@ -318,6 +418,14 @@ def discard_live_source(url):
 
 def search_live_cache(query, limit=18):
     """Rank temporary live chunks by lexical overlap with the user's query."""
+    if settings.runtime_source_cache_enabled:
+        try:
+            from .runtime_source_cache import search_sources
+            cached_sources = search_sources(query, limit=min(limit, 8))
+            for source in cached_sources:
+                cached_source_hits(source["url"])
+        except (OSError, sqlite3.Error):
+            logger.exception("Could not search runtime PCCOE source cache")
     terms = _terms(query)
     if not terms:
         return []
@@ -442,6 +550,54 @@ def _crawlable_url(url: str) -> bool:
     extension=("."+filename.rsplit(".",1)[-1]) if "." in filename else ""
     return extension not in _STATIC_ASSET_EXTENSIONS
 
+def _header_value(headers, name):
+    return next(
+        (str(value) for key,value in (headers or {}).items() if str(key).casefold()==name.casefold()),
+        "",
+    )
+
+def _source_filename(url, headers=None, file_type=None):
+    disposition=_header_value(headers,"content-disposition")
+    filename=""
+    if disposition:
+        message=Message()
+        message["content-disposition"]=disposition
+        filename=message.get_filename() or ""
+    if not filename:
+        filename=urlsplit(url).path.rsplit("/",1)[-1]
+    filename=filename.replace("\\","/").rsplit("/",1)[-1].strip()
+    if not filename:
+        filename="PCCOE document"
+    expected_extension=_EXTENSION_BY_FILE_TYPE.get(file_type)
+    if expected_extension and Path(filename).suffix.casefold()!=expected_extension:
+        filename=Path(filename).stem or "PCCOE document"
+        filename+=expected_extension
+    return filename
+
+def _source_file_details(url, headers=None, body=b""):
+    """Identify a supported linked document from its URL or response metadata."""
+    content_type=_header_value(headers,"content-type").split(";",1)[0].strip().casefold()
+    disposition=_header_value(headers,"content-disposition")
+    filename=_source_filename(url,headers)
+    extension=Path(filename).suffix.casefold()
+    file_type=None
+    if body.startswith(b"%PDF"):
+        file_type="PDF"
+    elif content_type in _FILE_TYPE_BY_MIME:
+        file_type=_FILE_TYPE_BY_MIME[content_type]
+    elif extension in _FILE_TYPE_BY_EXTENSION:
+        file_type=_FILE_TYPE_BY_EXTENSION[extension]
+    if file_type in {"DOCX","PPTX","XLSX"} and body and not body.startswith(b"PK"):
+        return {"type":file_type,"title":filename,"valid_signature":False}
+    if not file_type:
+        return None
+    return {
+        "type":file_type,
+        "title":_source_filename(url,headers,file_type),
+        "valid_signature":True,
+        "content_disposition":bool(disposition),
+    }
+
 def _strip_js_comments(source):
     """Remove JavaScript comments without damaging quoted URLs or text."""
     out=[]; i=0; quote=None; escaped=False
@@ -527,9 +683,9 @@ _JS_RECORD_KEYS={
     "qualification":"Qualification","experience":"Experience","aoi":"Area of Interest",
     "areaofinterest":"Area of Interest","department":"Department","program":"Program",
     "course":"Course","subject":"Subject","code":"Code","unit":"Unit",
-    "description":"Description","content":"Content","heading":"Heading","date":"Date",
+    "description":"Description","content":"Content","text":"Text","heading":"Heading","date":"Date",
     "event":"Event","club":"Club","amount":"Amount","fee":"Fee","package":"Package",
-    "company":"Company","placement":"Placement","url":"URL","href":"Link",
+    "company":"Company","placement":"Placement","url":"URL","href":"Link","link":"Link",
     "venue":"Venue","semester":"Semester","academicYear":"Academic year",
 }
 
@@ -557,7 +713,7 @@ def _js_object_records(source, limit=200):
                     if value and len(value)<1200 and not value.startswith(("http://", "https://")) or (value and key.lower() in {"url","href"}):
                         fields.append((label," ".join(value.split())))
             labels={label.casefold() for label,_ in fields}
-            identifying=labels & {"name","title","designation","role","course","subject","code","unit","description","content","heading","date","event","club","amount","fee","company","placement"}
+            identifying=labels & {"name","title","designation","role","course","subject","code","unit","description","content","text","heading","date","event","club","amount","fee","company","placement"}
             if len(fields)>=2 and identifying:
                 line="\n".join(f"{label} | {value}" for label,value in fields)
                 normalized=re.sub(r"\W+"," ",line.casefold()).strip()
@@ -640,9 +796,16 @@ def _index_xml_source(url, body, extraction, query=None):
     return _store_live_text(text, metadata, query=query)
 
 def _store_live_text(text, metadata, query=None):
+    metadata={
+        **metadata,
+        "fetched_at":metadata.get("fetched_at") or datetime.now(timezone.utc).isoformat(),
+        "parsing_status":"parsed",
+    }
     if is_memory_source_mode():
         return _cache_live_documents([(text, metadata)], query=query)
-    return add_document(text, metadata)
+    added=add_document(text, metadata)
+    _cache_live_documents([(text, metadata)], query=query)
+    return added
 
 def _json_data_text(soup, max_records=1200):
     """Turn JSON-LD and common client-app state blobs into readable records."""
@@ -666,21 +829,21 @@ def _embedded_links(soup, base_url):
     for tag in soup.find_all("script"):
         raw=tag.string or tag.get_text()
         if not raw: continue
-        for match in re.finditer(r"(?:href|url|file|src|download|document)\s*[:=]\s*['\"]([^'\"]{2,500})['\"]",raw,re.I):
+        for match in re.finditer(r"(?:href|url|file|src|download|document|link)\s*[:=]\s*['\"]([^'\"]{2,500})['\"]",raw,re.I):
             value=match.group(1).replace(r"\/","/")
-            if value.startswith(("/","http://","https://")):
+            if value.startswith(("/","./","../","http://","https://")) or Path(urlsplit(value).path).suffix.lower() in _SUPPORTED_LINK_EXTENSIONS:
                 links.append(urljoin(base_url,value))
     result=[]
     for link in links:
         try: candidate=canonical(link)
         except (ValueError,TypeError): continue
         suffix=Path(urlsplit(candidate).path).suffix.lower()
-        if suffix and suffix not in {".php",".html",".htm",".asp",".aspx",".jsp",".pdf",".docx",".pptx",".xlsx",".csv",".json",".xml"}:
+        if suffix and suffix not in _SUPPORTED_LINK_EXTENSIONS:
             continue
         if safe_url(candidate) and candidate not in result: result.append(candidate)
     return result
 
-def _dynamic_script_urls(soup, base_url, visible_text, robots):
+def _dynamic_script_urls(soup, base_url, visible_text, robots,max_results=6):
     """Select a bounded set of same-host data scripts for sparse/JS pages."""
     host=urlsplit(base_url).hostname
     page_hint=re.search(r"faculty|profile|staff|teacher|people|member|roster|club|event|placement|syllabus|course|academic|department|program|notice|fee|calendar|research|publication",base_url,re.I)
@@ -695,70 +858,266 @@ def _dynamic_script_urls(soup, base_url, visible_text, robots):
         relevant=filename_hint.search(name) or (sparse and page_hint and app_bundle.search(urlsplit(candidate).path))
         if same_host and relevant and safe_url(candidate) and (robots is None or robots.can_fetch(AGENT,candidate)):
             if candidate not in urls: urls.append(candidate)
-        if len(urls)>=6: break
+        if len(urls)>=max_results: break
     return urls
+
+def _limited_source_get(client,url,max_bytes):
+    """Fetch one response without following redirects or buffering beyond its limit."""
+    host=(urlsplit(url).hostname or "").casefold()
+    interval=max(0.0,float(settings.runtime_source_request_interval_seconds))
+    with _source_request_lock:
+        elapsed=time.monotonic()-_source_request_times.get(host,0.0)
+        if elapsed<interval:
+            time.sleep(interval-elapsed)
+        _source_request_times[host]=time.monotonic()
+    with client.stream("GET",url) as response:
+        content_length=response.headers.get("content-length")
+        if content_length:
+            try:
+                declared_length=int(content_length)
+            except (TypeError,ValueError):
+                declared_length=0
+            if declared_length>max_bytes:
+                raise ValueError(f"Response exceeds the {max_bytes} byte source limit")
+        chunks=[]
+        total=0
+        for chunk in response.iter_bytes():
+            total+=len(chunk)
+            if total>max_bytes:
+                raise ValueError(f"Response exceeds the {max_bytes} byte source limit")
+            chunks.append(chunk)
+        return response.status_code,dict(response.headers),b"".join(chunks)
+
+def _fetch_scoped_source(client,url,max_bytes,timeout,robots_cache,max_redirects=3):
+    """Follow a few validated official redirects, checking each host's robots policy."""
+    current=canonical(url)
+    for redirect_number in range(max_redirects+1):
+        if not safe_url(current):
+            raise RuntimeError(f"Refusing out-of-scope source URL: {current}")
+        parsed=urlsplit(current)
+        origin=f"{parsed.scheme}://{parsed.netloc}"
+        if origin not in robots_cache:
+            robots_url=origin+"/robots.txt"
+            status,_,body=_limited_source_get(client,robots_url,512_000)
+            parser=RobotFileParser()
+            parser.set_url(robots_url)
+            if status==404:
+                parser.parse(["User-agent: *","Allow: /"])
+            elif status==200:
+                parser.parse(body.decode("utf-8",errors="replace").splitlines())
+            else:
+                raise RuntimeError(f"robots.txt returned HTTP {status} for {origin}")
+            robots_cache[origin]=parser
+        if not robots_cache[origin].can_fetch(AGENT,current):
+            raise RuntimeError(f"robots.txt disallows fetching {current}")
+        status,headers,body=_limited_source_get(client,current,max_bytes)
+        if status in {301,302,303,307,308}:
+            location=headers.get("location")
+            if not location:
+                raise RuntimeError(f"Redirect has no Location header for {current}")
+            if redirect_number>=max_redirects:
+                raise RuntimeError(f"Too many redirects while fetching {url}")
+            target=canonical(urljoin(current,location))
+            if not safe_url(target):
+                raise RuntimeError(f"Refusing out-of-scope redirect target: {target}")
+            current=target
+            continue
+        return status,headers,body,current,robots_cache[origin]
+    raise RuntimeError(f"Too many redirects while fetching {url}")
+
+def discover_sitemap_urls(base_url,query,limit=4):
+    """Find a few query-relevant URLs from one configured PCCOE host sitemap."""
+    if limit<=0 or not safe_url(base_url):
+        return []
+    parsed=urlsplit(canonical(base_url))
+    origin=f"{parsed.scheme}://{parsed.netloc}"
+    timeout=max(1,settings.runtime_source_timeout_seconds)
+    query_terms={
+        token.casefold()
+        for token in re.findall(r"[^\W_]+",str(query or ""),re.UNICODE)
+        if len(token)>2
+    }
+    if not query_terms:
+        return []
+    candidates=[]
+    try:
+        with httpx.Client(
+            timeout=timeout,
+            follow_redirects=False,
+            headers={"User-Agent":AGENT+"/1.0 (polite academic crawler)"},
+        ) as client:
+            robots_url=origin+"/robots.txt"
+            status,headers,body=_limited_source_get(client,robots_url,512_000)
+            for _ in range(3):
+                if status not in {301,302,303,307,308}:
+                    break
+                location=headers.get("location")
+                if not location:
+                    return []
+                robots_url=canonical(urljoin(robots_url,location))
+                if not safe_url(robots_url):
+                    return []
+                status,headers,body=_limited_source_get(client,robots_url,512_000)
+            if status==200:
+                sitemap_urls=[
+                    line.partition(":")[2].strip()
+                    for line in body.decode("utf-8",errors="replace").splitlines()
+                    if line.lower().startswith("sitemap:")
+                ]
+            else:
+                sitemap_urls=[origin+"/sitemap.xml"]
+            for sitemap_url in sitemap_urls[:2]:
+                if not safe_url(sitemap_url):
+                    continue
+                status,_,sitemap_body,_,_=_fetch_scoped_source(
+                    client,
+                    sitemap_url,
+                    min(settings.runtime_source_max_bytes,2_000_000),
+                    timeout,
+                    {},
+                )
+                if status!=200:
+                    continue
+                try:
+                    root=ElementTree.fromstring(sitemap_body)
+                except ElementTree.ParseError:
+                    continue
+                locations=[
+                    node.text.strip()
+                    for node in list(root.iter())[:2000]
+                    if node.tag.rsplit("}",1)[-1].casefold()=="loc"
+                    and node.text and node.text.strip()
+                ]
+                if root.tag.rsplit("}",1)[-1].casefold()=="sitemapindex":
+                    for child_sitemap in locations[:2]:
+                        if not safe_url(child_sitemap):
+                            continue
+                        child_status,_,child_body,_,_=_fetch_scoped_source(
+                            client,
+                            child_sitemap,
+                            min(settings.runtime_source_max_bytes,2_000_000),
+                            timeout,
+                            {},
+                        )
+                        if child_status!=200:
+                            continue
+                        try:
+                            child_root=ElementTree.fromstring(child_body)
+                        except ElementTree.ParseError:
+                            continue
+                        locations.extend(
+                            node.text.strip()
+                            for node in list(child_root.iter())[:2000]
+                            if node.tag.rsplit("}",1)[-1].casefold()=="loc"
+                            and node.text and node.text.strip()
+                        )
+                for candidate in locations:
+                    candidate=canonical(candidate)
+                    if candidate==canonical(base_url) or not safe_url(candidate) or not _crawlable_url(candidate):
+                        continue
+                    identity=urlsplit(candidate).path.replace("/"," ").replace("-"," ").replace("_"," ")
+                    overlap=len(query_terms&{
+                        token.casefold()
+                        for token in re.findall(r"[^\W_]+",identity,re.UNICODE)
+                    })
+                    if overlap:
+                        candidates.append((overlap,candidate))
+    except (httpx.HTTPError,OSError,RuntimeError,ValueError):
+        logger.info("Runtime PCCOE sitemap discovery was unavailable for %s",origin)
+        return []
+    candidates.sort(key=lambda item:(-item[0],item[1]))
+    return list(dict.fromkeys(url for _,url in candidates))[:limit]
 
 def refresh_live_source(url: str, timeout: float = 12, query: str | None = None, related_limit: int = 0):
     """Fetch and parse an official URL; optionally follow query-relevant links."""
     url=canonical(url)
     if not safe_url(url): return 0
+    source_started=time.perf_counter()
     try:
+        timeout=min(max(1,timeout),max(1,settings.runtime_source_timeout_seconds))
+        max_bytes=max(1024,settings.runtime_source_max_bytes)
         with httpx.Client(timeout=timeout,follow_redirects=False,headers={"User-Agent":AGENT+"/1.0 (polite academic crawler)"}) as client:
-            origin=f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
-            robots=RobotFileParser(); robots.set_url(origin+"/robots.txt")
-            try:
-                policy=client.get(origin+"/robots.txt")
-                if policy.status_code==404: robots.parse(["User-agent: *","Allow: /"])
-                elif policy.status_code==200: robots.parse(policy.text.splitlines())
-                else: return 0
-            except httpx.HTTPError: return 0
-            if not robots.can_fetch(AGENT,url): return 0
-            response=client.get(url)
-            if response.is_redirect:
-                target=canonical(urljoin(url,response.headers.get("location","")))
-                if not safe_url(target): return 0
-                target_origin=f"{urlsplit(target).scheme}://{urlsplit(target).netloc}"
-                target_robots=robots
-                if target_origin!=origin:
-                    target_robots=RobotFileParser()
-                    target_robots.set_url(target_origin+"/robots.txt")
-                    target_policy=client.get(target_origin+"/robots.txt")
-                    if target_policy.status_code==404:
-                        target_robots.parse(["User-agent: *","Allow: /"])
-                    elif target_policy.status_code==200:
-                        target_robots.parse(target_policy.text.splitlines())
-                    else:
-                        return 0
-                if not target_robots.can_fetch(AGENT,target): return 0
-                url=target; response=client.get(url)
-                if response.is_redirect: return 0
-            response.raise_for_status()
-            content_type=response.headers.get("content-type","").lower()
+            robots_cache={}
+            status,headers,body,_,robots=_fetch_scoped_source(
+                client,url,max_bytes,timeout,robots_cache,
+            )
+            if status!=200:
+                return 0
+            fetched_at=time.perf_counter()
+            logger.info(
+                "PCCOE live source fetch completed in %.1f ms (%d bytes)",
+                (fetched_at-source_started)*1000,len(body),
+            )
+            content_type=_header_value(headers,"content-type").casefold()
             extension=Path(urlsplit(url).path).suffix.lower()
-            if "pdf" in content_type or extension==".pdf" or response.content.startswith(b"%PDF"):
-                filename=urlsplit(url).path.rsplit("/",1)[-1] or "PCCOE document.pdf"
-                if is_memory_source_mode():
+            file_details=_source_file_details(url,headers,body)
+            if file_details:
+                filename=file_details["title"]
+                parse_started=time.perf_counter()
+                try:
+                    if not file_details["valid_signature"]:
+                        raise ValueError(f"Invalid ZIP signature for {file_details['type']} file")
                     from .ingest import extract
-                    return _cache_live_documents(extract(filename,response.content,url),query=query)
-                from .ingest import ingest
-                return ingest(filename,response.content,url)
-            if extension in {".docx",".pptx",".xlsx",".csv"} or "text/csv" in content_type:
-                filename=urlsplit(url).path.rsplit("/",1)[-1] or f"PCCOE document{extension}"
+                    documents=extract(filename,body,url)
+                    if not documents:
+                        raise RuntimeError(f"No searchable text was extracted from {filename}")
+                except Exception as exc:
+                    logger.info(
+                        "PCCOE linked-document parsing failed after %.1f ms (%s)",
+                        (time.perf_counter()-parse_started)*1000,
+                        file_details["type"],
+                    )
+                    from .runtime_source_cache import record_failure
+                    record_failure(
+                        url,
+                        "parse_failed",
+                        title=filename,
+                        source_type=file_details["type"],
+                        failure_reason=f"{type(exc).__name__}: {exc}",
+                    )
+                    raise
+                logger.info(
+                    "PCCOE linked-document parsing completed in %.1f ms (%s, %d sections)",
+                    (time.perf_counter()-parse_started)*1000,
+                    file_details["type"],len(documents),
+                )
                 if is_memory_source_mode():
-                    from .ingest import extract
-                    return _cache_live_documents(extract(filename,response.content,url),query=query)
-                from .ingest import ingest
-                return ingest(filename,response.content,url)
+                    return _cache_live_documents(documents,query=query)
+                from .ingest import ingest_extracted
+                index_started=time.perf_counter()
+                added=ingest_extracted(filename,documents,url)
+                logger.info(
+                    "PCCOE linked-document indexing completed in %.1f ms (%d chunks changed)",
+                    (time.perf_counter()-index_started)*1000,added,
+                )
+                _cache_live_documents(documents,query=query)
+                return added
             if extension==".json" or "application/json" in content_type:
-                text=_json_payload_text(response.text)
-                if not text: return 0
+                text=_json_payload_text(body.decode("utf-8",errors="replace"))
+                if not text:
+                    from .runtime_source_cache import record_failure
+                    record_failure(
+                        url,"unreadable",title=urlsplit(url).path.rsplit("/",1)[-1],
+                        source_type="JSON",failure_reason="No searchable JSON records were extracted",
+                    )
+                    return 0
                 checked=datetime.now(timezone.utc).isoformat()
                 title=urlsplit(url).path.rsplit("/",1)[-1] or "PCCOE structured data"
                 return _store_live_text(text,{"title":title,"url":url,"source_key":url,"source_id":url,"category":classify_category(url,title,text),"department":infer_department(url,title),"academic_year":extract_academic_year(url+" "+title+" "+text),"type":"JSON","extraction":"live-json","last_checked_at":checked,"last_successful_sync_at":checked},query=query)
             if extension==".xml" or "xml" in content_type:
-                return _index_xml_source(url,response.content,"live-xml",query=query)
-            if "html" not in content_type and "xhtml" not in content_type: return 0
-            soup=BeautifulSoup(response.content,"html.parser")
+                return _index_xml_source(url,body,"live-xml",query=query)
+            if "html" not in content_type and "xhtml" not in content_type:
+                from .runtime_source_cache import record_failure
+                record_failure(
+                    url,
+                    "unsupported",
+                    title=_source_filename(url,headers),
+                    source_type=content_type or "unknown",
+                    failure_reason=f"Unsupported content type: {content_type or 'unknown'}",
+                )
+                return 0
+            parse_started=time.perf_counter()
+            soup=BeautifulSoup(body,"html.parser")
             title=soup.title.get_text(" ",strip=True) if soup.title else url
             description=soup.find("meta",attrs={"name":re.compile(r"^description$",re.I)})
             page_description=description.get("content","").strip() if description else ""
@@ -772,33 +1131,75 @@ def refresh_live_source(url: str, timeout: float = 12, query: str | None = None,
                     except (ValueError,TypeError): continue
                     if target==url or not safe_url(target): continue
                     target_suffix=Path(urlsplit(target).path).suffix.lower()
-                    if target_suffix and target_suffix not in {".php",".html",".htm",".asp",".aspx",".jsp",".pdf",".docx",".pptx",".xlsx",".csv",".json",".xml"}: continue
+                    if target_suffix and target_suffix not in _SUPPORTED_LINK_EXTENSIONS: continue
                     link_terms=_terms(label+" "+urlsplit(target).path.replace("/"," ").replace("-"," ").replace("_"," "))
                     overlap=len(query_terms&link_terms)
                     if overlap:
                         related_links.append((overlap/len(query_terms),target))
+                # Syllabus tables can be populated by inline JavaScript, so
+                # their PDFs are not anchor elements. Follow only a bounded
+                # set of same-site embedded PDFs and prioritize the requested
+                # academic year when one is present.
+                if re.search(r"syllabus|curriculum",url,re.I):
+                    for target in _embedded_links(soup,url):
+                        if Path(urlsplit(target).path).suffix.lower()!=".pdf": continue
+                        if urlsplit(target).hostname!=urlsplit(url).hostname: continue
+                        path_terms=_terms(urlsplit(target).path.replace("/"," ").replace("-"," ").replace("_"," "))
+                        overlap=len(query_terms&path_terms)
+                        year_match=re.search(r"20\d{2}\s*[-_]\s*(?:\d{2}|20\d{2})",target)
+                        requested_year=re.search(r"20\d{2}\s*[-/]\s*(?:\d{2}|20\d{2})",query)
+                        freshness=0.4 if year_match and requested_year and year_match.group(0).replace("_","-")==requested_year.group(0).replace("/","-") else 0.0
+                        related_links.append((overlap/max(1,len(query_terms))+freshness,target))
                 related_links=sorted(set(related_links),reverse=True)[:related_limit]
-            robots_for_scripts=robots
-            script_urls=_dynamic_script_urls(soup,url,visible_text,robots_for_scripts)
+            script_urls=_dynamic_script_urls(soup,url,visible_text,robots,max_results=2)
             dynamic_parts=[]
             structured=_json_data_text(soup)
             if structured: dynamic_parts.append("Structured JSON page data:\n"+structured)
+            inline_records=[]
+            for inline_script in soup.find_all("script",src=False)[:8]:
+                raw=inline_script.string or inline_script.get_text()
+                if not raw or len(raw)>2_000_000: continue
+                records=_js_object_records(raw,limit=300)
+                if records: inline_records.extend(records[:300-len(inline_records)])
+                if len(inline_records)>=300: break
+            if inline_records: dynamic_parts.append("Structured inline JavaScript page data:\n"+"\n\n".join(inline_records))
             text=extract_html(soup,url)
             for script_url in dict.fromkeys(script_urls):
                 try:
-                    js=client.get(script_url)
-                    if js.status_code==200 and len(js.content)<=4_000_000:
-                        records=_js_profile_records(js.text)
-                        if not records: records=_js_object_records(js.text)
+                    js_status,_,js_body,_,_=_fetch_scoped_source(
+                        client,script_url,4_000_000,timeout,robots_cache,
+                    )
+                    if js_status==200:
+                        js_text=js_body.decode("utf-8",errors="replace")
+                        records=_js_profile_records(js_text)
+                        if not records: records=_js_object_records(js_text)
                         if records: dynamic_parts.append("Structured JavaScript page data from "+script_url+":\n"+"\n\n".join(records))
-                except httpx.HTTPError:
+                except (httpx.HTTPError,ValueError,RuntimeError):
                     continue
             if dynamic_parts:
                 text+="\n\nDynamically embedded page records:\n"+"\n\n".join(dynamic_parts)
             if page_description: text="Page description: "+page_description+"\n"+text
-            if not text.strip(): return 0
+            if not text.strip():
+                from .runtime_source_cache import record_failure
+                record_failure(
+                    url,
+                    "unreadable",
+                    title=title,
+                    source_type="HTML",
+                    failure_reason="No searchable page text was extracted",
+                )
+                return 0
+            logger.info(
+                "PCCOE HTML parsing and extraction completed in %.1f ms",
+                (time.perf_counter()-parse_started)*1000,
+            )
             checked=datetime.now(timezone.utc).isoformat()
-            added=_store_live_text(text,{"title":title,"url":url,"source_key":url,"source_id":url,"category":classify_category(url,title,text),"department":infer_department(url,title),"academic_year":extract_academic_year(url+" "+title+" "+text),"type":"HTML","extraction":"live-http+javascript" if dynamic_parts else "live-http","last_checked_at":checked,"last_successful_sync_at":checked},query=query)
+            index_started=time.perf_counter()
+            added=_store_live_text(text,{"title":title,"url":url,"source_key":url,"source_id":url,"category":classify_category(url,title,text),"department":infer_department(url,title),"academic_year":extract_academic_year(url+" "+title+" "+text),"type":"HTML","extraction":"live-http+javascript" if dynamic_parts else "live-http","last_checked_at":checked,"last_successful_sync_at":checked,"fetched_at":checked,"parsing_status":"parsed"},query=query)
+            logger.info(
+                "PCCOE HTML indexing completed in %.1f ms (%d chunks changed)",
+                (time.perf_counter()-index_started)*1000,added,
+            )
             # A results page often links to the syllabus/report/form that has
             # the answer. Follow only a small number of links whose anchor or
             # path overlaps this query; keep the same robots/domain checks.
@@ -854,6 +1255,49 @@ _CORE_PCCOE_DISCOVERY_SEEDS = (
 def _seed_urls():
     configured=[settings.college_url,*settings.seed_urls.split(","),*_CORE_ADMISSION_SEEDS,*_CORE_PCCOE_DISCOVERY_SEEDS]
     return list(dict.fromkeys(canonical(value.strip()) for value in configured if value.strip()))
+
+def _index_identity():
+    """Stable, non-reversible identity for the persistent index path."""
+    location=os.path.normcase(os.path.abspath(settings.chroma_path))
+    return hashlib.sha256(location.encode("utf-8")).hexdigest()[:16]
+
+def _retry_unindexed_seed_sources(seed_urls, seen):
+    """Requeue visited seeds missing from the active index.
+
+    A crawl checkpoint can outlive a change to the configured Chroma path.
+    A URL marked visited is not proof that it exists in the active collection,
+    so reconcile high-value seeds before resuming the saved frontier.
+    """
+    seen_urls={canonical(url) for url in seen if isinstance(url,str)}
+    candidates=list(dict.fromkeys(
+        canonical(url) for url in seed_urls if canonical(url) in seen_urls
+    ))
+    if not candidates:
+        return []
+    indexed=set()
+    try:
+        result=collection.get(
+            where={"source_key":{"$in":candidates}},
+            include=["metadatas"],
+        )
+        for metadata in result.get("metadatas") or []:
+            source_key=metadata.get("source_key") if isinstance(metadata,dict) else None
+            if source_key:
+                indexed.add(canonical(source_key))
+    except Exception:
+        # Compatibility fallback for Chroma versions without `$in` filters.
+        for url in candidates:
+            try:
+                result=collection.get(
+                    where={"source_key":url},
+                    include=["metadatas"],
+                    limit=1,
+                )
+                if result.get("ids"):
+                    indexed.add(url)
+            except Exception:
+                logger.exception("Could not check whether crawl seed is indexed: %s",url)
+    return [url for url in candidates if url not in indexed]
 
 def _retry_unindexed_faculty_rosters(seed_urls, seen):
     """Revisit seeded faculty PDFs that an older parser marked visited but never indexed."""
@@ -952,6 +1396,8 @@ def extract_html(soup: BeautifulSoup, base_url: str = "") -> str:
         if value:
             if node.name=="a" and node.get("href"):
                 sections.append(f"Link: {value} | {urljoin(base_url, node.get('href'))}")
+            elif node.name=="li":
+                sections.append(f"- {value}")
             else:
                 sections.append(value)
     # Keep useful pages that are mostly plain text without semantic tags.
@@ -1070,7 +1516,19 @@ async def crawl():
     seen, sitemap_seen, robots_cache = set(), set(), {}
     footer_hosts = set()
     checkpoint = _read_json(_checkpoint_path)
-    resume = isinstance(checkpoint, dict) and checkpoint.get("status") in {"running", "interrupted", "partial", "stopped"} and bool(checkpoint.get("queue"))
+    index_identity=_index_identity()
+    checkpoint_index=checkpoint.get("index_identity") if isinstance(checkpoint,dict) else None
+    index_changed=bool(checkpoint_index and checkpoint_index!=index_identity)
+    if index_changed:
+        logger.warning(
+            "Crawl checkpoint belongs to a different persistent index; starting from configured seeds"
+        )
+    resume = (
+        not index_changed
+        and isinstance(checkpoint, dict)
+        and checkpoint.get("status") in {"running", "interrupted", "partial", "stopped"}
+        and bool(checkpoint.get("queue"))
+    )
     if resume:
         queue = deque(checkpoint.get("queue", []))
         seen = {url for url in checkpoint.get("seen", []) if _url_shape_problem(url) is None}
@@ -1083,11 +1541,18 @@ async def crawl():
         retry_urls = _retryable_urls(checkpoint.get("errors", []))
         try:
             missing_roster_urls=_retry_unindexed_faculty_rosters(seed_urls,seen)
+            missing_seed_urls=_retry_unindexed_seed_sources(seed_urls,seen)
         except Exception:
             running=False
             raise
-        queue = _prioritize_unseen_seeds(queue, seed_urls, seen, retry_urls+missing_roster_urls)
-        seen.difference_update(retry_urls+missing_roster_urls)
+        missing_priority=list(dict.fromkeys(missing_seed_urls+missing_roster_urls))
+        if missing_seed_urls:
+            logger.warning(
+                "Re-queueing %d configured PCCOE seeds absent from the active index",
+                len(missing_seed_urls),
+            )
+        queue = _prioritize_unseen_seeds(queue, seed_urls, seen, retry_urls+missing_priority)
+        seen.difference_update(retry_urls+missing_priority)
     else:
         retry_urls = _retryable_urls(last_sync.get("errors", [])) if last_sync.get("status") in {"partial", "interrupted"} else []
         seed_urls = _seed_urls()
@@ -1138,13 +1603,13 @@ async def crawl():
         }
     started = datetime.fromisoformat(checkpoint["started_at"]) if resume and checkpoint.get("started_at") else started
     starting_seen_count = len(seen)
-    last_sync = {"status": "running", "processed": processed, "failed": failed, "started_at": started.isoformat(), "resuming": resume, "queued": len(queue)}
+    last_sync = {"status": "running", "processed": processed, "failed": failed, "started_at": started.isoformat(), "resuming": resume, "queued": len(queue), "index_identity":index_identity}
     _write_json(_status_path, last_sync)
 
     last_checkpoint_processed = processed
     def checkpoint_state(status="running", force=False):
         nonlocal last_checkpoint_processed
-        state = {"status": status, "queue": list(queue), "seen": list(seen), "sitemap_seen": list(sitemap_seen),
+        state = {"status": status, "index_identity":index_identity, "queue": list(queue), "seen": list(seen), "sitemap_seen": list(sitemap_seen),
                  "processed": processed, "failed": failed, "updated_sources": updated, "unchanged_sources": unchanged,
                  "removed_chunks": removed, "skipped": skipped_robots, "robots_blocked": robots_blocked,
                  "unsupported": unsupported, "skipped_details": skipped_details[-50:], "hosts": host_counts,
@@ -1162,11 +1627,16 @@ async def crawl():
                        "pending_hosts":dict(sorted(pending_hosts.items(),key=lambda row:(-row[1],row[0]))),
                        "pending_types":dict(pending_types),"sitemap_errors": len(sitemap_errors)})
         _write_json(_status_path, public)
-    def record_failure(url,exc,terminal=False):
+    def record_failure(url,exc,terminal=False,file_details=None,fetched_at=None):
         nonlocal failed
         failed += 1
         error=_error_summary(exc)
         failure={"url":url,"error":error}
+        if file_details:
+            failure["type"]=file_details.get("type","")
+            failure["title"]=file_details.get("title","")
+        if fetched_at:
+            failure["fetched_at"]=fetched_at
         rate_limited=bool(re.search(r"429|RateLimitError|RESOURCE_EXHAUSTED|quota|rate.?limit",error,re.I))
         if rate_limited:
             failure["retry_after"]=(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()
@@ -1193,6 +1663,8 @@ async def crawl():
                 while _active_queries:
                     await asyncio.sleep(0.05)
                 url = canonical(queue.popleft())
+                file_details=None
+                source_fetched_at=None
                 if url in seen:
                     continue
                 if not _crawlable_url(url):
@@ -1234,6 +1706,7 @@ async def crawl():
                             if safe_url(target) and _crawlable_url(target) and target not in queue:
                                 queue.append(target)
                             continue
+                        file_details=_source_file_details(url,response.headers)
                         response.raise_for_status()
                         # A valid 8–10 MB official faculty roster can take
                         # several minutes from the source host. A fixed 90s
@@ -1245,35 +1718,32 @@ async def crawl():
                             content_length=int(response.headers.get("content-length", "0"))
                         except ValueError:
                             content_length=0
-                        is_document=Path(urlsplit(url).path).suffix.lower() in {".pdf",".docx",".pptx",".xlsx",".csv"}
+                        is_document=bool(file_details)
                         rate_budget=(content_length/(15*1024)*1.5) if content_length else (900 if is_document else 90)
                         transfer_timeout=min(3600,max(90,rate_budget if is_document else 90))
                         async with asyncio.timeout(transfer_timeout):
                             body = await read_limited(response, 40_000_000)
                     logger.info("Fetched PCCOE source %s (%s bytes)", url, len(body))
                     content_type = response.headers.get("content-type", "").lower()
+                    file_details=_source_file_details(url,response.headers,body)
+                    source_fetched_at=datetime.now(timezone.utc).isoformat()
                     changed = 0
-                    file_path=url.lower().split("?",1)[0]
-                    extension=Path(urlsplit(file_path).path).suffix.lower()
-                    if "pdf" in content_type or extension==".pdf" or body.startswith(b"%PDF"):
+                    if file_details:
+                        if not file_details["valid_signature"]:
+                            raise ValueError(f"Invalid ZIP signature for {file_details['type']} file")
                         from .ingest import ingest
-                        filename = urlsplit(url).path.rsplit("/", 1)[-1] or "PCCOE document.pdf"
-                        changed = await asyncio.to_thread(ingest, filename, body, url)
-                    elif extension in {".docx", ".pptx", ".xlsx"} and body.startswith(b"PK"):
-                        from .ingest import ingest
-                        filename = urlsplit(url).path.rsplit("/", 1)[-1] or f"PCCOE document{extension}"
-                        changed = await asyncio.to_thread(ingest, filename, body, url)
-                    elif extension==".csv" or "text/csv" in content_type:
-                        from .ingest import ingest
-                        filename = urlsplit(url).path.rsplit("/", 1)[-1] or "PCCOE data.csv"
-                        changed = await asyncio.to_thread(ingest, filename, body, url)
-                    elif extension==".json" or "application/json" in content_type:
+                        changed = await asyncio.to_thread(ingest, file_details["title"], body, url)
+                        logger.info(
+                            "Parsed linked PCCOE %s file %s at %s",
+                            file_details["type"],file_details["title"],url,
+                        )
+                    elif Path(urlsplit(url).path).suffix.lower()==".json" or "application/json" in content_type:
                         text=_json_payload_text(body.decode("utf-8",errors="replace"))
                         if text:
-                            checked_at=datetime.now(timezone.utc).isoformat()
+                            checked_at=source_fetched_at
                             filename=urlsplit(url).path.rsplit("/",1)[-1] or "PCCOE structured data"
-                            changed=await asyncio.to_thread(add_document,text,{"title":filename,"url":url,"category":classify_category(url,filename,text),"department":infer_department(url,filename),"academic_year":extract_academic_year(url+" "+filename+" "+text),"type":"JSON","extraction":"json-data","last_checked_at":checked_at,"last_successful_sync_at":checked_at})
-                    elif extension==".xml" or "xml" in content_type:
+                            changed=await asyncio.to_thread(add_document,text,{"title":filename,"url":url,"category":classify_category(url,filename,text),"department":infer_department(url,filename),"academic_year":extract_academic_year(url+" "+filename+" "+text),"type":"JSON","extraction":"json-data","last_checked_at":checked_at,"last_successful_sync_at":checked_at,"fetched_at":checked_at,"parsing_status":"parsed"})
+                    elif Path(urlsplit(url).path).suffix.lower()==".xml" or "xml" in content_type:
                         changed=await asyncio.to_thread(_index_xml_source,url,body,"xml-data")
                     elif "html" in content_type or "xhtml" in content_type:
                         soup = BeautifulSoup(body, "html.parser")
@@ -1288,6 +1758,14 @@ async def crawl():
                         dynamic_parts=[]
                         structured=_json_data_text(soup)
                         if structured: dynamic_parts.append("Structured JSON page data:\n"+structured)
+                        inline_records=[]
+                        for inline_script in soup.find_all("script",src=False)[:8]:
+                            raw=inline_script.string or inline_script.get_text()
+                            if not raw or len(raw)>2_000_000: continue
+                            records=_js_object_records(raw,limit=300)
+                            if records: inline_records.extend(records[:300-len(inline_records)])
+                            if len(inline_records)>=300: break
+                        if inline_records: dynamic_parts.append("Structured inline JavaScript page data:\n"+"\n\n".join(inline_records))
                         script_urls=_dynamic_script_urls(soup,url,visible_text,parser)
                         for script_url in script_urls:
                             try:
@@ -1323,7 +1801,14 @@ async def crawl():
                                 queue.append(child)
                     else:
                         unsupported += 1
-                        skipped_details.append({"url":url,"reason":f"Unsupported content type: {content_type or 'unknown'}"})
+                        filename=_source_filename(url,response.headers)
+                        skipped_details.append({
+                            "url":url,
+                            "title":filename,
+                            "type":content_type or Path(filename).suffix.lstrip(".").upper() or "unknown",
+                            "fetched_at":source_fetched_at,
+                            "reason":f"Unsupported content type: {content_type or 'unknown'}",
+                        })
                         continue
                     processed += 1
                     recovered = sum(1 for item in failures if item.get("url") == url)
@@ -1343,10 +1828,10 @@ async def crawl():
                     terminal=status_code<500 and status_code not in (408,425,429)
                     if status_code in (404, 410):
                         removed += await asyncio.to_thread(remove_document, url)
-                    record_failure(url,RuntimeError(f"HTTP {status_code}"),terminal=terminal)
+                    record_failure(url,RuntimeError(f"HTTP {status_code}"),terminal=terminal,file_details=file_details,fetched_at=source_fetched_at)
                 except Exception as exc:
-                    record_failure(url,exc)
-                last_sync = {"status": "running", "processed": processed, "updated_sources": updated, "unchanged_sources": unchanged, "removed_chunks": removed, "failed": failed, "skipped": skipped_robots, "robots_blocked": robots_blocked, "unsupported": unsupported, "skipped_details": skipped_details[-50:], "sitemap_errors": len(sitemap_errors), "discovered": len(seen), "hosts": host_counts.copy(), "started_at": started.isoformat()}
+                    record_failure(url,exc,file_details=file_details,fetched_at=source_fetched_at)
+                last_sync = {"status": "running", "index_identity":index_identity, "processed": processed, "updated_sources": updated, "unchanged_sources": unchanged, "removed_chunks": removed, "failed": failed, "skipped": skipped_robots, "robots_blocked": robots_blocked, "unsupported": unsupported, "skipped_details": skipped_details[-50:], "sitemap_errors": len(sitemap_errors), "discovered": len(seen), "hosts": host_counts.copy(), "started_at": started.isoformat()}
                 checkpoint_state()
                 await asyncio.sleep(0.25)
     except Exception as exc:
@@ -1358,7 +1843,7 @@ async def crawl():
         capped = bool(queue) and len(seen) - starting_seen_count >= settings.max_crawl_pages and not _stop_requested
         stopped=_stop_requested and bool(queue)
         status = "stopped" if stopped else ("failed" if failed and not processed else ("partial" if failed or capped else "complete"))
-        last_sync = {"status": status, "processed": processed, "updated_sources": updated, "unchanged_sources": unchanged, "removed_chunks": removed, "failed": failed, "skipped": skipped_robots, "robots_blocked": robots_blocked, "unsupported": unsupported, "skipped_details": skipped_details[-50:], "sitemap_errors": len(sitemap_errors), "discovered": len(seen), "hosts": host_counts, "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(), "duration_seconds": round(duration, 2), "capped": capped, "queued": len(queue), "errors": failures[-100:], "sitemap_error_details": sitemap_errors[-50:]}
+        last_sync = {"status": status, "index_identity":index_identity, "processed": processed, "updated_sources": updated, "unchanged_sources": unchanged, "removed_chunks": removed, "failed": failed, "skipped": skipped_robots, "robots_blocked": robots_blocked, "unsupported": unsupported, "skipped_details": skipped_details[-50:], "sitemap_errors": len(sitemap_errors), "discovered": len(seen), "hosts": host_counts, "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(), "duration_seconds": round(duration, 2), "capped": capped, "queued": len(queue), "errors": failures[-100:], "sitemap_error_details": sitemap_errors[-50:]}
         checkpoint_state(status)
         if not queue:
             try: _checkpoint_path.unlink(missing_ok=True)

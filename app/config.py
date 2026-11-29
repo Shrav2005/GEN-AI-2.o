@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     jwt_secret_key: str = ""
     jwt_cookie_name: str = "pccoe_access_token"
     jwt_token_ttl_minutes: int = 720
-    source_storage_mode: str = "memory"
+    source_storage_mode: str = "persistent"
     # Automatically use a configured provider; retain the local extractive
     # answerer when the user has not added an API key.
     llm_provider: str = "auto"
@@ -89,9 +89,23 @@ class Settings(BaseSettings):
     admin_token: str = ""
     confidence_threshold: float = 0.50
     live_web_fallback: bool = True
-    crawl_mode: str = "on_demand_memory"
+    crawl_mode: str = "persistent"
+    runtime_source_cache_enabled: bool = True
+    runtime_source_cache_ttl_minutes: int = 1
+    runtime_source_cache_max_sources: int = 128
+    runtime_source_cache_max_bytes: int = 52428800
+    runtime_source_max_bytes: int = 16777216
+    runtime_source_max_pages: int = 4
+    runtime_source_max_concurrency: int = 2
+    runtime_source_timeout_seconds: int = 30
+    runtime_source_total_timeout_seconds: int = 60
+    runtime_source_request_interval_seconds: float = 0.25
     max_crawl_pages: int = 5000
     max_crawl_queue_urls: int = 50000
+    max_document_pages: int = 200
+    max_ocr_pages: int = 40
+    max_document_rows: int = 20000
+    max_document_cells: int = 1000000
     crawl_interval_hours: int = 24
     frontend_origin: str = "http://localhost:5173"
 

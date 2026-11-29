@@ -1,6 +1,6 @@
 import re
 from difflib import SequenceMatcher
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 CATEGORY_RULES = [
     ("Admissions", ("admission", "cap-round", "eligibility", "mht-cet", "entrance exam", "erp registration", "branch change")),
@@ -37,6 +37,13 @@ DEPARTMENT_HOSTS = {
     "computer regional": "Computer Engineering (Regional Language)",
     "computer (regional language)": "Computer Engineering (Regional Language)",
     "computer engineering regional language": "Computer Engineering (Regional Language)",
+    "cs": "Computer Engineering",
+    "cse": "Computer Engineering",
+    "computer science": "Computer Engineering",
+    "computer science engineering": "Computer Engineering",
+    "computer science and engineering": "Computer Engineering",
+    "computer science & engineering": "Computer Engineering",
+    "computer engineering": "Computer Engineering",
     "it": "Information Technology",
     "information technology": "Information Technology",
     "entc": "Electronics and Telecommunication",
@@ -56,6 +63,7 @@ DEPARTMENT_HOSTS = {
     "ai": "Artificial Intelligence",
     "aiml": "Artificial Intelligence and Machine Learning",
     "ai ml": "Artificial Intelligence and Machine Learning",
+    "ai & ml": "Artificial Intelligence and Machine Learning",
     "ai/ml": "Artificial Intelligence and Machine Learning",
     "ai-ml": "Artificial Intelligence and Machine Learning",
     # The college's official full name contains the generic word "Computer".
@@ -113,6 +121,23 @@ def resolve_department(value: str):
         return None
     return best[1],best[2]
 
+def resolve_departments(value: str):
+    """Resolve every explicitly named department, preserving mention order."""
+    matches=[]
+    for alias,label in sorted(DEPARTMENT_HOSTS.items(),key=lambda item:len(item[0]),reverse=True):
+        if alias=="it":
+            found=list(re.finditer(r"(?<!\w)IT(?!\w)",value))
+        else:
+            found=list(re.finditer(r"(?<!\w)"+re.escape(alias)+r"(?!\w)",value,re.I))
+        if found: matches.append((found[0].start(),-len(alias),alias,label))
+    out=[]; covered=[]
+    for start,neg_len,alias,label in sorted(matches):
+        end=start-neg_len
+        if any(start>=lo and end<=hi for lo,hi in covered): continue
+        if label not in {item[1] for item in out}:
+            out.append((alias,label)); covered.append((start,end))
+    return out
+
 def _term_pattern(term: str):
     # Match whole words (with optional plural/-ing endings) only. Plain
     # substring matching made "gre" match "degree" and "cat" match
@@ -127,6 +152,12 @@ _CATEGORY_PATTERNS = [
 def classify_category(url: str, title: str, content: str = "") -> str:
     # Prefer the page identity over incidental words in the global navigation.
     page_identity = f"{url} {title}".lower()
+    if re.search(
+        r"(?:^|[\s/_-])rr(?:[\s/_.-]|$)|\br\s*&\s*r\b|"
+        r"\brules?[-_\s]+and[-_\s]+regulations?\b",
+        page_identity,
+    ):
+        return "Academic regulations and attendance"
     for category, patterns in _CATEGORY_PATTERNS:
         if any(pattern.search(page_identity) for pattern in patterns):
             return category
@@ -150,14 +181,34 @@ def infer_department(url: str, title: str = "") -> str:
         return "Civil Engineering (Regional Language)"
     if re.search(r"(?:^|/)(?:computerregional|compregional)(?:/|$)",path):
         return "Computer Engineering (Regional Language)"
-    value = (path+" "+title).lower()
+    value = (unquote(path)+" "+title).lower()
+    if re.search(
+        r"(?:computer\s+science\s*(?:&|and)\s*engineering\s*)?"
+        r"(?:\(\s*)?ai\s*(?:&|and)\s*ml(?:\s*\))?",
+        value,
+    ):
+        return "Artificial Intelligence and Machine Learning"
     for key, label in (("computer", "Computer Engineering"), ("information technology", "Information Technology"), ("e&tc", "Electronics and Telecommunication"), ("civil", "Civil Engineering"), ("mechanical", "Mechanical Engineering"), ("mech", "Mechanical Engineering"), ("artificial intelligence", "Artificial Intelligence")):
         if re.search(r"(?<![a-z])"+re.escape(key)+r"(?![a-z])",value):
             return label
     return "Institution-wide"
 
 def extract_academic_year(value: str):
-    matches=re.findall(r"\b(20\d{2})\s*[-–/]\s*(\d{2}|20\d{2})\b",value or "")
+    value=value or ""
+    scope_clarifications=re.findall(
+        r"(?m)^\s*Scope clarification:\s*(.+?)\s*$",
+        value,
+    )
+    for scope in reversed(scope_clarifications):
+        matches=re.findall(r"\b(20\d{2})\s*[-–/]\s*(\d{2}|20\d{2})\b",scope)
+        normalized=[]
+        for start,end in matches:
+            end=start[:2]+end if len(end)==2 else end
+            if 0 <= int(end)-int(start) <= 2:
+                normalized.append((int(start),int(end),f"{start}-{end}"))
+        if normalized:
+            return max(normalized,key=lambda item:(item[0],item[1]))[2]
+    matches=re.findall(r"\b(20\d{2})\s*[-–/]\s*(\d{2}|20\d{2})\b",value)
     if not matches: return None
     normalized=[]
     for start,end in matches:

@@ -1,11 +1,18 @@
-import {useEffect,useRef,useState,type FormEvent,type ReactElement} from 'react';
+import {Fragment,useEffect,useRef,useState,type FormEvent,type ReactElement} from 'react';
 import {ArrowUp,BookOpen,CalendarDays,GraduationCap,LogOut,MessageSquare,Plus,ShieldCheck,Sparkles,Trash2} from 'lucide-react';
 
-type Source={id?:string;title:string;url:string;page?:number;category?:string;type?:string};
+type Source={id?:string;title:string;url:string;page?:number;sections?:string[];category?:string;type?:string;fetched_at?:string};
 type Message={role:'user'|'assistant';text:string;sources?:Source[];fallback?:boolean;generation?:string};
 type Chat={session_id:string;title:string;updated_at:string;preview?:string|null};
 type User={id:number;email:string};
 const ideas=[['Admission process','Eligibility criteria, entrance exams & required documents',GraduationCap],['Find my syllabus','Course structure, modules, exams & resources',BookOpen],['Exam timetable','Dates, schedules, notices & exam guidelines',CalendarDays],['Fee structure','Annual tuition fees, category-wise details',ShieldCheck]] as const;
+
+function answerStatus(message:Message){
+  if(message.generation==='general-model')return {label:'• General answer',unverified:false};
+  if(message.generation==='clarification'||message.generation==='awaiting-clarification')return {label:'• Follow-up needed',unverified:false};
+  if((message.sources?.length??0)>0)return {label:'• Sources linked',unverified:false};
+  return {label:'• Not verified',unverified:true};
+}
 
 function apiFetch(input:RequestInfo|URL,init:RequestInit={}){
   return fetch(input,{...init,credentials:'include'});
@@ -26,26 +33,54 @@ function renderInline(text:string){
 function renderAnswer(text:string){
   const blocks:ReactElement[]=[];let listItems:ReactElement[]=[];let listType:'ul'|'ol'|null=null;
   const flushList=()=>{if(!listType||!listItems.length)return;const List=listType;blocks.push(<List className="answer-list" key={`list-${blocks.length}`}>{listItems}</List>);listItems=[];listType=null};
+  const parseTableRow=(line:string)=>line.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(cell=>cell.trim());
   const lines=text.split(/\r?\n/);
   for(let index=0;index<lines.length;index++){
     const value=lines[index].trim();
     if(!value){flushList();continue;}
-    if(value.startsWith('|')&&index+1<lines.length&&/^\s*\|?[\s:|-]+\|?\s*$/.test(lines[index+1])){
+    const tableSeparator=/^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+    if(value.includes('|')&&index+1<lines.length&&tableSeparator.test(lines[index+1])){
       flushList();
-      const rows:string[][]=[value.split('|').slice(1,-1).map(cell=>cell.trim())];
+      const rows:string[][]=[parseTableRow(value)];
       index+=2;
-      while(index<lines.length&&lines[index].trim().startsWith('|')){
-        rows.push(lines[index].trim().split('|').slice(1,-1).map(cell=>cell.trim()));index++;
+      while(index<lines.length&&lines[index].includes('|')){
+        rows.push(parseTableRow(lines[index]));index++;
       }
       index--;
-      blocks.push(<div className="table-scroll" key={`table-${index}`}><table className="answer-table"><thead><tr>{rows[0].map((cell,column)=><th key={column}>{renderInline(cell)}</th>)}</tr></thead><tbody>{rows.slice(1).map((row,rowIndex)=><tr key={rowIndex}>{rows[0].map((_,column)=><td key={column}>{renderInline(row[column]||'')}</td>)}</tr>)}</tbody></table></div>);
+      const listTable=rows[0].filter(Boolean).length>=5&&rows.length===2;
+      if(listTable){
+        const citationOnly=/^(?:\[\d+\]\s*)+$/;
+        const listValues=rows.slice(1).flat().filter(Boolean);
+        const sharedCitation=listValues.length>0&&listValues[0]&&citationOnly.test(listValues[0])&&listValues.every(cell=>cell===listValues[0]);
+        if(sharedCitation)blocks.push(<p className="list-citation" key={`list-citation-${index}`}>Source {listValues[0]} applies to this list.</p>);
+        const items=rows[0].map((item,column)=>{
+          const values=rows.slice(1).map(row=>row[column]||'').filter(Boolean);
+          const citationsOnly=values.length>0&&values.every(cell=>citationOnly.test(cell));
+          const detail=citationsOnly
+            ? sharedCitation?'':values.join(' ')
+            : values.length?`— ${values.join('; ')}`:'';
+          return [item,detail].filter(Boolean).join(' ');
+        }).filter(Boolean);
+        blocks.push(<ul className="answer-list" key={`table-list-${index}`}>{items.map((item,itemIndex)=><li key={itemIndex}>{renderInline(item)}</li>)}</ul>);
+      }else{
+        const dataRows=rows.slice(1);
+        blocks.push(<Fragment key={`table-${index}`}>
+          <div className="table-scroll"><table className="answer-table"><thead><tr>{rows[0].map((cell,column)=><th key={column}>{renderInline(cell)}</th>)}</tr></thead><tbody>{dataRows.map((row,rowIndex)=><tr key={rowIndex}>{rows[0].map((_,column)=><td key={column}>{renderInline(row[column]||'')}</td>)}</tr>)}</tbody></table></div>
+          <div className="table-cards">{dataRows.map((row,rowIndex)=><dl className="table-card" key={rowIndex}>{rows[0].map((heading,column)=>{
+            const cell=row[column]||'';
+            return cell?<div key={column}><dt>{renderInline(heading||`Column ${column+1}`)}</dt><dd>{renderInline(cell)}</dd></div>:null;
+          })}</dl>)}</div>
+        </Fragment>);
+      }
       continue;
     }
     const bullet=value.match(/^[-*•]\s+(.+)/);const numbered=value.match(/^\d+[.)]\s+(.+)/);
     if(bullet||numbered){const nextType=bullet?'ul':'ol';if(listType&&listType!==nextType)flushList();listType=nextType;listItems.push(<li key={`item-${index}`}>{renderInline((bullet||numbered)![1])}</li>);continue;}
     flushList();
     const heading=value.match(/^(#{1,3})\s+(.+)/);
-    if(heading){blocks.push(<h3 className="answer-heading" key={index}>{renderInline(heading[2])}</h3>);continue;}
+    const sectionHeading=value.match(/^([^:]{1,60}):$/);
+    const headingText=heading?.[2]??sectionHeading?.[1];
+    if(headingText){blocks.push(<h3 className="answer-heading" key={index}>{renderInline(headingText)}</h3>);continue;}
     blocks.push(<p key={index}>{renderInline(value)}</p>);
   }
   flushList();return blocks;
@@ -179,7 +214,7 @@ export default function App(){
     </aside>
     <header>
       <button className="icon quiet" onClick={()=>setSidebarOpen(true)} aria-label="Open chat history"><MessageSquare size={18}/></button>
-      <div className="brand"><div className="brandmark"><Sparkles size={17}/></div><div><strong>College Knowledge Assistant</strong><small>Live official PCCOE sources • Source links included</small></div></div>
+      <div className="brand"><div className="brandmark"><Sparkles size={17}/></div><div><strong>College Knowledge Assistant</strong><small>Official PCCOE sources • Source links included</small></div></div>
       <a className="site-pill" href="https://www.pccoepune.com/" target="_blank" rel="noreferrer">PCCOE Pune <span>↗</span></a>
     </header>
     {authError&&<div className="app-alert" role="alert">{authError}<button onClick={()=>setAuthError('')} aria-label="Dismiss error">×</button></div>}
@@ -187,19 +222,19 @@ export default function App(){
       {messages.length===0?<div className="welcome">
         <div className="hero-icon"><Sparkles size={23}/></div>
         <h1>How can I help you?</h1>
-        <p>Ask a question about PCCOE or start a general conversation. PCCOE facts are checked against live official pages when you ask.</p>
+        <p>Ask about PCCOE or start a general conversation. I search the local official index first and check current pages when more evidence is needed.</p>
         <div className="cards">{ideas.map(([title,desc,Icon])=><button className="suggestion" key={title} onClick={()=>void send(title)}><span className="card-icon"><Icon size={16}/></span><strong>{title}</strong><small>{desc}</small></button>)}</div>
-        <div className="trust"><ShieldCheck size={14}/>Official pages are fetched when needed; source content isn’t added to a persistent index.</div>
+        <div className="trust"><ShieldCheck size={14}/>Official PCCOE pages are checked when needed; recent public source text is cached briefly for faster follow-ups.</div>
       </div>:<div className="messages">
         {messages.map((message,index)=><article className={'message '+message.role} key={index}>
           <div className="avatar">{message.role==='assistant'?<Sparkles size={15}/>:<span>You</span>}</div>
           <div className="bubble">
-            <div className="who">{message.role==='assistant'?(message.generation==='general-model'?'Assistant':'Assistant · PCCOE'):'You'}{message.role==='assistant'&&<span className={'verified '+(message.fallback?'unverified':'')}>{message.generation==='general-model'?'• General answer':message.fallback?'• Not verified':(message.sources?.length??0)>0?'• Sources linked':message.text.includes('?')?'• Follow-up question':'• Ready'}</span>}</div>
+            <div className="who">{message.role==='assistant'?(message.generation==='general-model'?'Assistant':'Assistant · PCCOE'):'You'}{message.role==='assistant'&&(()=>{const status=answerStatus(message);return <span className={'verified '+(status.unverified?'unverified':'')}>{status.label}</span>})()}</div>
             {message.role==='assistant'?<div className="answer-text">{renderAnswer(message.text)}</div>:<p>{message.text}</p>}
-            {(message.sources?.length??0)>0&&<div className="sources"><b>Official sources</b>{message.sources?.map((source,index)=><a key={index} href={source.url} target="_blank" rel="noreferrer">{source.id?`${source.id} `:''}{source.title}{source.page?` · page ${source.page}`:''}<span>↗</span></a>)}</div>}
+            {(message.sources?.length??0)>0&&<div className="sources"><b>Official sources</b>{message.sources?.map((source,index)=><a key={index} href={source.url} target="_blank" rel="noreferrer"><span>{source.id?`${source.id} `:''}{source.title}{source.page?` · page ${source.page}`:''}{source.sections?.length?` · ${source.sections.join(', ')}`:''}{source.fetched_at?` · checked ${source.fetched_at.slice(0,10)}`:''}</span><span>↗</span></a>)}</div>}
           </div>
         </article>)}
-        {busy&&<div className="loading"><span/> Checking your question and fetching current PCCOE sources…</div>}
+        {busy&&<div className="loading" role="status"><span/> Searching official PCCOE information…</div>}
       </div>}
     </section>
     <footer>
@@ -207,7 +242,7 @@ export default function App(){
         <textarea ref={picker} value={input} onChange={event=>setInput(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void send()}}} placeholder="Ask anything…" rows={1}/>
         <button className="send" disabled={!input.trim()||busy} onClick={()=>void send()} aria-label="Send"><ArrowUp size={18}/></button>
       </div>
-      <p>{provider==='unknown'?'PCCOE answers are grounded in official pages when available. ':'PCCOE pages are checked live; chats are saved to your account. '}AI can make mistakes.</p>
+      <p>{provider==='unknown'?'PCCOE answers are grounded in official sources when available. ':'PCCOE answers are grounded in official sources when available; chats are saved to your account. '}AI can make mistakes.</p>
     </footer>
   </main>;
 }

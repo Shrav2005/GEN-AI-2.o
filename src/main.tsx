@@ -1,1 +1,1 @@
-import React from 'react'; import {createRoot} from 'react-dom/client'; import App from './App'; import './style.css'; import './onboarding.css'; createRoot(document.getElementById('root')!).render(<React.StrictMode><App/></React.StrictMode>);
+import React from 'react'; import {createRoot} from 'react-dom/client'; import App from './App'; import './style.css'; import './onboarding.css'; import './responsive.css'; createRoot(document.getElementById('root')!).render(<React.StrictMode><App/></React.StrictMode>);

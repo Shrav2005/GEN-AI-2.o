@@ -104,6 +104,7 @@ class AccountStoreTests(unittest.TestCase):
                  patch.object(auth_module, "conversations", store), \
                  patch.object(settings, "jwt_secret_key", "test-jwt-secret-key-long-enough-123456"), \
                  patch.object(settings, "environment", "test"), \
+                 patch.object(settings, "source_storage_mode", "memory"), \
                  patch.object(main_module, "_answer_or_error", return_value={
                      "answer": "Grounded answer",
                      "sources": [{"title": "Official page", "url": "https://www.pccoepune.com/"}],

@@ -1,0 +1,210 @@
+html,
+body,
+#root {
+  width: 100%;
+  min-width: 0;
+  min-height: 100%;
+}
+
+body {
+  overflow-x: hidden;
+}
+
+.shell {
+  width: 100%;
+  height: 100dvh;
+  min-height: 100svh;
+  overflow: hidden;
+}
+
+header,
+.brand,
+.conversation,
+.messages,
+.message,
+.bubble,
+.answer-text,
+.sources,
+.composer,
+.composer textarea {
+  min-width: 0;
+}
+
+header {
+  flex: 0 0 68px;
+}
+
+.brand > div:last-child {
+  min-width: 0;
+}
+
+.brand strong,
+.brand small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  align-items: stretch;
+  overflow: hidden;
+}
+
+.messages {
+  flex: 1;
+  max-height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.message {
+  width: 100%;
+  align-items: flex-start;
+}
+
+.bubble {
+  max-width: calc(100% - 40px);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.bubble p,
+.answer-text,
+.answer-text a,
+.answer-text code,
+.sources a,
+.sources a > span:first-child {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sources a {
+  min-width: 0;
+  align-items: flex-start;
+}
+
+.sources a > span:first-child {
+  min-width: 0;
+  flex: 1;
+}
+
+.sources a > span:last-child {
+  flex: none;
+}
+
+.answer-text .list-citation {
+  margin: 8px 0 3px;
+  color: #656a77;
+  font-size: 12px;
+}
+
+.answer-text ul.answer-list,
+.answer-text ol.answer-list {
+  display: block;
+  columns: 1;
+  column-count: 1;
+  column-width: auto;
+}
+
+.answer-text ul.answer-list > li,
+.answer-text ol.answer-list > li {
+  display: list-item;
+  width: auto;
+  break-inside: avoid;
+}
+
+.table-scroll {
+  width: 100%;
+  overscroll-behavior-x: contain;
+}
+
+.table-cards {
+  display: none;
+}
+
+.table-card {
+  display: grid;
+  gap: 7px;
+  margin: 0 0 10px;
+  padding: 11px 12px;
+  border: 1px solid #e4e6eb;
+  border-radius: 9px;
+  background: #fff;
+}
+
+.table-card > div {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  gap: 10px;
+  min-width: 0;
+}
+
+.table-card dt,
+.table-card dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.table-card dt {
+  color: #555967;
+  font-weight: 650;
+}
+
+.answer-table {
+  width: max-content;
+  min-width: 100%;
+}
+
+.answer-table th,
+.answer-table td {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+@media (max-width: 600px) {
+  .table-scroll {
+    display: none;
+  }
+
+  .table-cards {
+    display: grid;
+    gap: 8px;
+  }
+
+  header {
+    flex-basis: 60px;
+  }
+
+  .conversation {
+    min-height: 0;
+  }
+
+  .bubble {
+    max-width: calc(100% - 32px);
+  }
+
+  .messages {
+    padding: 24px 0;
+  }
+}
+
+@media (max-width: 420px) {
+  .brand strong {
+    max-width: 145px;
+    font-size: 11px;
+  }
+
+  .brand small {
+    max-width: 145px;
+  }
+
+  .site-pill {
+    padding: 7px 8px;
+    font-size: 10px;
+  }
+}
