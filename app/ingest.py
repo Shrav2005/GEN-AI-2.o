@@ -98,6 +98,21 @@ def _text_layer_is_garbled(text):
     short_words=sum(len(word)<=2 for word in words)
     return short_words/len(words)>=0.65
 
+def _page_range_label(page_numbers):
+    pages=sorted({int(number)+1 for number in page_numbers})
+    if not pages:
+        return ""
+    ranges=[]
+    start=previous=pages[0]
+    for page in pages[1:]:
+        if page==previous+1:
+            previous=page
+            continue
+        ranges.append(str(start) if start==previous else f"{start}-{previous}")
+        start=previous=page
+    ranges.append(str(start) if start==previous else f"{start}-{previous}")
+    return ",".join(ranges)
+
 def _file_metadata(filename,source_url,text,file_type,checked_at,**extra):
     source_key=source_url or f"local://{filename}"
     return {
@@ -244,10 +259,6 @@ def extract(filename: str, data: bytes, source_url: str = ""):
             if not pages_to_ocr:
                 raise RuntimeError(f"Scanned PDF has no pages available for OCR: {filename}")
             ocr_page_limit=max(1,int(settings.max_ocr_pages))
-            if len(pages_to_ocr)>ocr_page_limit:
-                raise RuntimeError(
-                    f"OCR requires {len(pages_to_ocr)} pages; configured limit is {ocr_page_limit}"
-                )
             ocr_sections=[]
             ocr_page_ranges=[]
             ocr_engines=set()
@@ -256,7 +267,25 @@ def extract(filename: str, data: bytes, source_url: str = ""):
             last_batch_error=None
             for offset in range(0,len(pages_to_ocr),4):
                 page_numbers=pages_to_ocr[offset:offset+4]
-                page_range=f"{page_numbers[0]+1}-{page_numbers[-1]+1}"
+                page_range=_page_range_label(page_numbers)
+                if len(pages_to_ocr)>ocr_page_limit:
+                    # Large scans use the bundled local OCR engine instead of
+                    # expanding the remote OCR budget or dropping the source.
+                    # max_document_pages remains the hard bound on work.
+                    try:
+                        ocr_text=_rapid_ocr_pages(data,pages_to_ocr)
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"Local OCR failed for {filename}, pages {page_range}: {type(exc).__name__}"
+                        ) from exc
+                    if not ocr_text.strip():
+                        raise RuntimeError(f"Local OCR returned no text for {filename}, pages {page_range}")
+                    ocr_engines.add("rapidocr")
+                    ocr_sections.append(f"Pages {page_range}\n{ocr_text}")
+                    ocr_page_ranges.extend(
+                        re.findall(r"\d+(?:-\d+)?",page_range)
+                    )
+                    break
                 batch_prompt=f"{prompt} These are original PDF pages {page_range}; include the page number with each page's content."
                 ocr_text=""
                 gemini_error=None
@@ -297,7 +326,7 @@ def extract(filename: str, data: bytes, source_url: str = ""):
                         groq_sections=[]
                         for groq_offset in range(0,len(page_numbers),2):
                             groq_pages=page_numbers[groq_offset:groq_offset+2]
-                            groq_range=f"{groq_pages[0]+1}-{groq_pages[-1]+1}"
+                            groq_range=_page_range_label(groq_pages)
                             groq_prompt=f"{prompt} These are original PDF pages {groq_range}; include the page number with each page's content."
                             groq_text=_groq_ocr_pages(data,groq_pages,groq_prompt)
                             if groq_text:
@@ -351,7 +380,11 @@ def extract(filename: str, data: bytes, source_url: str = ""):
             page_numbers=[
                 int(number)
                 for page_range in ocr_page_ranges
-                for number in page_range.split("-")
+                for part in page_range.split(",")
+                for number in (
+                    range(int(part.split("-")[0]),int(part.split("-")[-1])+1)
+                    if "-" in part else (int(part),)
+                )
             ]
             ocr_doc=(
                 ocr_text,
