@@ -15,15 +15,37 @@ from datetime import datetime, timezone
 
 _rapid_ocr_engine=None
 _rapid_ocr_lock=threading.Lock()
+_rapid_ocr_session_limited=False
 
 def _rapid_ocr_pages(data,page_numbers):
     """Run optional local OCR for page images when remote OCR is unavailable."""
+    global _rapid_ocr_engine,_rapid_ocr_session_limited
     import numpy as np
     import pypdfium2 as pdfium
+    import cv2
+    cv2.setNumThreads(2)
+    import rapidocr_onnxruntime.utils as rapid_utils
+    from onnxruntime import SessionOptions
     from rapidocr_onnxruntime import RapidOCR
 
-    global _rapid_ocr_engine
     with _rapid_ocr_lock:
+        if not _rapid_ocr_session_limited:
+            original_session=rapid_utils.InferenceSession
+
+            def limited_session(*args,**kwargs):
+                session_options=args[1] if len(args)>1 else kwargs.get("sess_options")
+                if session_options is None:
+                    session_options=SessionOptions()
+                session_options.intra_op_num_threads=2
+                session_options.inter_op_num_threads=1
+                if len(args)>1:
+                    args=(args[0],session_options,*args[2:])
+                else:
+                    kwargs["sess_options"]=session_options
+                return original_session(*args,**kwargs)
+
+            rapid_utils.InferenceSession=limited_session
+            _rapid_ocr_session_limited=True
         if _rapid_ocr_engine is None:
             _rapid_ocr_engine=RapidOCR()
         engine=_rapid_ocr_engine
