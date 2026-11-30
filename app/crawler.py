@@ -1306,7 +1306,14 @@ def _retry_unindexed_faculty_rosters(seed_urls, seen):
         filename=Path(urlsplit(url).path).name
         if url not in seen or not re.search(r"(?:faculty|staff)[-_ ]?list.*\.pdf$",filename,re.I):
             continue
-        indexed=collection.get(where={"source_key":url},include=["metadatas"],limit=1)
+        try:
+            indexed=collection.get(where={"source_key":url},include=["metadatas"],limit=1)
+        except Exception:
+            # A temporary Chroma read/compaction error must not kill startup
+            # before the crawl's normal per-source recovery loop can run.
+            logger.exception("Could not check whether faculty roster is indexed: %s",url)
+            retry.append(url)
+            continue
         if not indexed.get("ids"):
             retry.append(url)
     return retry
@@ -1543,8 +1550,13 @@ async def crawl():
             missing_roster_urls=_retry_unindexed_faculty_rosters(seed_urls,seen)
             missing_seed_urls=_retry_unindexed_seed_sources(seed_urls,seen)
         except Exception:
-            running=False
-            raise
+            # A damaged/busy index must not leave a permanent "running" marker
+            # or discard the checkpoint frontier. Revisit configured seeds,
+            # then continue the saved queue and record normal per-page errors.
+            logger.exception("Seed/index reconciliation failed; resuming saved crawl frontier")
+            failures_for_seeds=[url for url in seed_urls if url in seen]
+            missing_roster_urls=[]
+            missing_seed_urls=failures_for_seeds
         missing_priority=list(dict.fromkeys(missing_seed_urls+missing_roster_urls))
         if missing_seed_urls:
             logger.warning(

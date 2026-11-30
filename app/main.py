@@ -4671,6 +4671,51 @@ def _fee_category_rows(text,kind):
         try:
             labels=cells[next(i for i,cell in enumerate(cells) if "fees head" in cell.casefold())+1:]
         except StopIteration:
+            labels=[]
+        if not labels:
+            # The official scanned fee PDFs sometimes come through OCR as a
+            # column-wise header with no separators. Use the known table schema
+            # only after checking its identifying header terms; all amounts are
+            # still read from that PDF's "Total Fees Payable" row below.
+            if kind=="first_year_btech_cap":
+                labels=[
+                    "OPEN",
+                    "SC/ST",
+                    "DT-VJ/NT/SBC with valid NCL (annual income below Rs. 8 lakh)",
+                    "OBC/EWS/EBC/SEBC with valid certificates (annual income below Rs. 8 lakh)",
+                    "TFWS",
+                    "J&K Migrant/NRI UET",
+                    "PMSSS",
+                    "Girls EBC/OBC/EWS/SEBC (annual income below Rs. 8 lakh)",
+                    "OPEN (OMS), outside Maharashtra State",
+                ]
+                required=("open","sc/st","dt-vj/nt/sbc","obc/ews/ebc/sebc","tfws","pmsss","girls","oms")
+            else:
+                labels=[
+                    "OPEN",
+                    "SC/ST",
+                    "DT-VJ/NT/SBC with valid NCL (annual income below Rs. 8 lakh)",
+                    "OBC/EWS/EBC/SEBC with valid certificates (annual income below Rs. 8 lakh)",
+                    "TFWS",
+                    "Girls EBC/OBC/EWS/SEBC (annual income below Rs. 8 lakh)",
+                    "OPEN (OMS), outside Maharashtra State",
+                ]
+                required=("open","sc/st","dt-vj/nt/sbc","obc/ews/ebc/sebc","tfws","girls","oms")
+            header_text=re.sub(r"[^a-z0-9/]+","",text.casefold())
+            if not all(re.sub(r"[^a-z0-9/]+","",term) in header_text for term in required):
+                return []
+    elif kind=="mtech_cap":
+        labels=[
+            "OPEN",
+            "SC/ST (annual income below Rs. 2.5 lakh)",
+            "DT-VJ/NT/SBC with valid NCL (annual income below Rs. 2.5 lakh)",
+            "OBC with valid certificates (annual income below Rs. 2.5 lakh)",
+            "Girls OBC (annual income below Rs. 2.5 lakh)",
+            "OPEN (OMS), outside Maharashtra State",
+        ]
+        header_text=re.sub(r"[^a-z0-9/]+","",text.casefold())
+        required=("open","sc/st","dt-vj/nt/sbc","obc","girls","oms")
+        if not all(re.sub(r"[^a-z0-9/]+","",term) in header_text for term in required):
             return []
     elif kind=="direct_second_year_btech_cap":
         labels=[
@@ -4681,6 +4726,10 @@ def _fee_category_rows(text,kind):
             "Girls EBC/OBC/EWS/SEBC (annual income below Rs. 8 lakh)",
             "OPEN (OMS), outside Maharashtra State",
         ]
+        header_text=re.sub(r"[^a-z0-9/]+","",text.casefold())
+        required=("open","sc/st","dt-vj/nt/sbc","obc/ews/ebc/sebc","girls","oms")
+        if not all(re.sub(r"[^a-z0-9/]+","",term) in header_text for term in required):
+            return []
     elif kind=="first_year_btech_acap":
         labels=[
             "OPEN",
@@ -5923,14 +5972,11 @@ def answer(question,history=None):
     if category_wise_fee_query:
         fee_result=_format_category_wise_fee_answer(effective_question,hits)
         if fee_result is None:
-            live=_live_web_answer(answer_question,history)
-            if live:
-                return live
             year=extract_academic_year(effective_question)
             period=f" for {year}" if year else ""
             message=(
                 f"I couldn’t verify a current official PCCOE fee schedule{period}. "
-                "I’m not substituting an unrelated program page or promotional snippet. "
+                "I’m not estimating amounts from search snippets or mixing admission routes. "
                 "Tell me your program and admission route if you want me to narrow the lookup."
             )
             return {
@@ -6298,21 +6344,27 @@ def answer(question,history=None):
         generated,source_list,generation=_compose_grounded_answer(answer_question,placement_result[1],history,placement_result[0])
         return {"answer":generated,"sources":source_list,"confidence":round(confidence,3),"fallback":generation!="model","generation":generation,"last_checked":datetime.now(timezone.utc).isoformat()}
     if fee_result:
-        generated,source_list,generation=_compose_grounded_answer(
-            answer_question,
+        # Fee amounts and category labels are extracted from official tables.
+        # Do not send them through a generative rewrite, which can silently
+        # merge admission routes or change numeric values between identical asks.
+        source_list=source_references(
             fee_result[1],
-            history,
-            fee_result[0],
             max_sources=12 if category_wise_fee_query else 3,
         )
-        return {"answer":generated,"sources":source_list,"confidence":round(confidence,3),"fallback":generation!="model","generation":generation,"last_checked":datetime.now(timezone.utc).isoformat()}
-    if fee_type and fee_type not in {"generic_fee"}:
-        live=_live_web_answer(answer_question,history)
-        if live: return live
+        return {
+            "answer":fee_result[0],
+            "sources":source_list,
+            "confidence":round(confidence,3),
+            "fallback":False,
+            "generation":"structured-fee-schedule",
+            "last_checked":datetime.now(timezone.utc).isoformat(),
+        }
+    if fee_type:
         fee_terms={"hostel":r"hostel|accommodation","mess":r"mess","hostel_and_mess":r"hostel|mess","tuition":r"tuition|engineering fee|b\.tech","admission":r"admission fee","examination":r"exam(?:ination)? fee","transport":r"transport|bus fee","development":r"development fee","deposit":r"deposit"}.get(fee_type,fee_type)
         relevant=[h for h in hits if re.search(fee_terms,h["text"]+" "+h["metadata"].get("title", ""),re.I)]
         refs=source_references(_compact_evidence(relevant,max_sources=2),max_sources=2)
-        message=f"I couldn’t verify a PCCOE {fee_type.replace('_',' ')} amount from a matching official fee schedule. I’m not substituting a different fee category. If you share the applicable program/category or academic year, I can narrow the lookup."
+        fee_label="fee" if fee_type=="generic_fee" else fee_type.replace("_"," ")
+        message=f"I couldn’t verify a PCCOE {fee_label} amount from a matching official fee schedule. I’m not substituting a different fee category or estimating from unrelated pages. If you share the applicable program/category or academic year, I can narrow the lookup."
         return {"answer":_translate_grounded_answer(question,message),"sources":refs,"confidence":round(confidence,3),"fallback":True,"generation":"insufficient-matching-fee-evidence","last_checked":datetime.now(timezone.utc).isoformat()}
     if faculty_result:
         incomplete=faculty_result[0].startswith("The indexed ")

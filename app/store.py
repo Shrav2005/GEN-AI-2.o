@@ -1,8 +1,10 @@
 import hashlib, os, sqlite3
 import logging
 import re
+import threading
 import time
 import unicodedata
+from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +15,15 @@ from .taxonomy import DEPARTMENT_HOSTS, infer_department, resolve_department
 
 logger=logging.getLogger(__name__)
 _LOCAL_SEARCH_EXECUTOR=ThreadPoolExecutor(max_workers=4,thread_name_prefix="pccoe-local-search")
+_INDEX_WRITE_LOCK=threading.RLock()
+
+def _serialize_index_write(function):
+    """Serialize Chroma mutations from crawl and query-time source refreshes."""
+    @wraps(function)
+    def wrapped(*args,**kwargs):
+        with _INDEX_WRITE_LOCK:
+            return function(*args,**kwargs)
+    return wrapped
 
 if settings.source_storage_mode == "persistent":
     os.makedirs(settings.chroma_path, exist_ok=True)
@@ -171,6 +182,7 @@ def _chunks(text, size=1150, overlap=160):
         chunks.append(current)
     return chunks
 
+@_serialize_index_write
 def add_document(text, metadata):
     """Index one source incrementally; replace stale chunks only after changed chunks upsert."""
     if settings.source_storage_mode != "persistent":
@@ -213,6 +225,7 @@ def add_document(text, metadata):
         collection.delete(ids=stale); _fts_delete(stale)
     return len(changed_ids)
 
+@_serialize_index_write
 def remove_document(source_url):
     ids=set()
     for field in ("url", "source_key"):
@@ -221,6 +234,7 @@ def remove_document(source_url):
     if ids: collection.delete(ids=list(ids)); _fts_delete(ids)
     return len(ids)
 
+@_serialize_index_write
 def remove_source_id(source_id):
     existing=collection.get(where={"source_id":source_id},include=[])
     ids=existing.get("ids",[])
