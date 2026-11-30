@@ -67,6 +67,7 @@ scheduler=AsyncIOScheduler()
 _live_search_cooldown_until=0.0
 _source_refresh_lock=threading.Lock()
 _source_refresh_times={}
+_fee_source_refresh_times={}
 _dynamic_lookup_lock=threading.Lock()
 _dynamic_lookup_cache={}
 
@@ -1762,6 +1763,75 @@ def _refresh_live_evidence(question,hits,limit=1):
             except Exception as exc:
                 _note_failure("Live evidence refresh",exc)
     return refreshed
+
+def _refresh_fee_sources(question,hits,history=None):
+    """Refresh the official fee index before answering a fee question.
+
+    The persistent Chroma index remains enabled. This fetches the official fee
+    listing and a small number of query-relevant linked schedules, then reruns
+    retrieval against the updated persistent index. Hostel/mess questions use
+    source discovery because they are not listed on the tuition schedule page.
+    """
+    if not settings.live_web_fallback:
+        return hits
+    fee_type=detect_fee_subtopic(question)
+    refreshed=False
+    if fee_type in {"hostel","mess","hostel_and_mess"}:
+        refreshed_urls=_refresh_live_evidence(
+            question,hits,limit=min(3,max(1,settings.runtime_source_max_pages-1))
+        )
+        refreshed=bool(refreshed_urls)
+        if not refreshed:
+            # Dynamic discovery may locate an official hostel/mess schedule
+            # that has not entered the persistent crawl yet. Its generated
+            # prose is intentionally ignored; only newly indexed evidence is
+            # used by the structured parser below.
+            _live_web_answer(question,history,evidence_hits=hits)
+            refreshed=True
+    else:
+        landing_url=next(
+            (
+                value.strip() for value in settings.seed_urls.split(",")
+                if urlsplit(value.strip()).path.casefold().endswith("/fee-structure.php")
+            ),
+            None,
+        )
+        if landing_url:
+            related_limit=min(3,max(0,settings.runtime_source_max_pages-1))
+            now=time.monotonic()
+            refresh_window=max(1,min(300,settings.runtime_source_cache_ttl_minutes*60))
+            with _source_refresh_lock:
+                last_refresh=_fee_source_refresh_times.get(landing_url,0)
+                should_refresh=now-last_refresh>=refresh_window
+                if should_refresh:
+                    _fee_source_refresh_times[landing_url]=now
+            if should_refresh:
+                try:
+                    refreshed=crawler.refresh_live_source(
+                        landing_url,
+                        timeout=min(12,max(1,settings.runtime_source_timeout_seconds)),
+                        query=question,
+                        related_limit=related_limit,
+                    )>0
+                except Exception as exc:
+                    _note_failure("Current official PCCOE fee schedule refresh",exc)
+                if not refreshed:
+                    with _source_refresh_lock:
+                        _fee_source_refresh_times.pop(landing_url,None)
+            else:
+                # The source was fetched recently; the persistent index already
+                # contains that response, so avoid downloading/OCRing the same
+                # fee PDFs again during the configured cache window.
+                refreshed=True
+    if not refreshed:
+        return hits
+    current_hits=knowledge_agent.retrieve(
+        question,
+        limit=40,
+        conversation_context=_conversation_context(history),
+        use_planner=False,
+    )
+    return current_hits or hits
 
 def _live_web_answer(question,history=None,evidence_hits=None,search_hints: tuple[str,...]=()):
     """Compatibility wrapper: live search discovers sources; RAG writes answers."""
@@ -5962,13 +6032,34 @@ def answer(question,history=None):
             "generation":"program-list-not-found",
             "last_checked":datetime.now(timezone.utc).isoformat(),
         }
+    hod_query=bool(re.search(r"\bhod\b|head\s+of\s+department|department\s+head",effective_question,re.I))
     hod_result=_format_hod_contact_answer(effective_question,hits)
+    if hod_query and hod_result and settings.live_web_fallback:
+        # HOD names can change while the persistent crawl is between daily
+        # refreshes. Re-fetch the exact official roster/profile before using
+        # its parsed name; if it cannot be checked, try dynamic discovery below.
+        refreshed_hod_urls=_refresh_live_evidence(
+            effective_question,hod_result[1],limit=min(2,settings.runtime_source_max_pages)
+        )
+        if refreshed_hod_urls:
+            fresh_hod_hits=knowledge_agent.retrieve(
+                effective_question,
+                limit=max(40,retrieval_limit),
+                conversation_context=conversation_context,
+                use_planner=False,
+            )
+            hits=fresh_hod_hits or hits
+            hod_result=_format_hod_contact_answer(effective_question,hits)
+        else:
+            hod_result=None
     faculty_result=_format_faculty_answer(effective_question,hits)
     placement_result=_format_placement_answer(effective_question,hits)
     clubs_result=_format_clubs_answer(effective_question,hits)
     fee_type=detect_fee_subtopic(question) or detect_fee_subtopic(effective_question)
     fee_result=None
     category_wise_fee_query=is_fee_category_breakdown_query(effective_question)
+    if fee_type or category_wise_fee_query:
+        hits=_refresh_fee_sources(effective_question,hits,history)
     if category_wise_fee_query:
         fee_result=_format_category_wise_fee_answer(effective_question,hits)
         if fee_result is None:

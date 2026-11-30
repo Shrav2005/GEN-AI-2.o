@@ -1082,7 +1082,7 @@ def refresh_live_source(url: str, timeout: float = 12, query: str | None = None,
                     file_details["type"],len(documents),
                 )
                 if is_memory_source_mode():
-                    return _cache_live_documents(documents,query=query)
+                    return max(1,_cache_live_documents(documents,query=query))
                 from .ingest import ingest_extracted
                 index_started=time.perf_counter()
                 added=ingest_extracted(filename,documents,url)
@@ -1091,7 +1091,9 @@ def refresh_live_source(url: str, timeout: float = 12, query: str | None = None,
                     (time.perf_counter()-index_started)*1000,added,
                 )
                 _cache_live_documents(documents,query=query)
-                return added
+                # This return value is also the caller's fetch-success signal.
+                # A valid unchanged page still counts as freshly checked.
+                return max(1,added)
             if extension==".json" or "application/json" in content_type:
                 text=_json_payload_text(body.decode("utf-8",errors="replace"))
                 if not text:
@@ -1103,7 +1105,8 @@ def refresh_live_source(url: str, timeout: float = 12, query: str | None = None,
                     return 0
                 checked=datetime.now(timezone.utc).isoformat()
                 title=urlsplit(url).path.rsplit("/",1)[-1] or "PCCOE structured data"
-                return _store_live_text(text,{"title":title,"url":url,"source_key":url,"source_id":url,"category":classify_category(url,title,text),"department":infer_department(url,title),"academic_year":extract_academic_year(url+" "+title+" "+text),"type":"JSON","extraction":"live-json","last_checked_at":checked,"last_successful_sync_at":checked},query=query)
+                indexed=_store_live_text(text,{"title":title,"url":url,"source_key":url,"source_id":url,"category":classify_category(url,title,text),"department":infer_department(url,title),"academic_year":extract_academic_year(url+" "+title+" "+text),"type":"JSON","extraction":"live-json","last_checked_at":checked,"last_successful_sync_at":checked},query=query)
+                return max(1,indexed)
             if extension==".xml" or "xml" in content_type:
                 return _index_xml_source(url,body,"live-xml",query=query)
             if "html" not in content_type and "xhtml" not in content_type:
@@ -1206,7 +1209,7 @@ def refresh_live_source(url: str, timeout: float = 12, query: str | None = None,
             for _,target in related_links:
                 try: added+=refresh_live_source(target,timeout=timeout,query=query)
                 except Exception: continue
-            return added
+            return max(1,added)
     except Exception:
         logger.exception("Live source refresh failed for %s",url)
         return 0
